@@ -163,6 +163,10 @@ fn main() {
         let frames = argv.get(i + 1).and_then(|n| n.parse().ok()).unwrap_or(300);
         exit_app(bench::dock_bench(frames));
     }
+    // `--frame-probe`: how frames are paced, in a small window for three seconds (no dock).
+    if flag("--frame-probe").is_some() {
+        exit_app(bench::frame_probe());
+    }
 
     // Development: what the ported services read on this PC (`--probe`).
     if flag("--probe").is_some() {

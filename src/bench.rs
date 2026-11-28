@@ -275,3 +275,119 @@ fn pictures(
     }
     Ok(())
 }
+
+/// `--frame-probe`: how the windows' frames are paced, in a small window in the top left corner of
+/// the screen for three seconds (no dock). It animates all the time; in the second half a thread
+/// also asks for a render a thousand times a second, as a fast mouse over the magnifying dock does.
+/// Printed for each half: renders a second and the gaps between them, and how long a closure
+/// posted to the UI thread waited to run (the time the thread was held up, e.g. in Present).
+pub fn frame_probe() -> i32 {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use crate::ui::window::{WindowOptions, open, request_animation_frame};
+    use crate::ui::{pct, view};
+
+    crate::theme::follow_look();
+    let start = Instant::now();
+    let renders: Rc<RefCell<Vec<Instant>>> = Rc::default();
+    let r2 = renders.clone();
+    let window = open(
+        WindowOptions {
+            title: "WindowsBar frame probe".into(),
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 16,
+            topmost: true,
+            tool: true,
+            no_activate: true,
+            ..Default::default()
+        },
+        move || {
+            r2.borrow_mut().push(Instant::now());
+            request_animation_frame();
+            let t = start.elapsed().as_secs_f32();
+            let w = 20.0 + 80.0 * (t * 3.0).sin().abs();
+            view()
+                .s(|s| s.w(pct(100.0)).h(pct(100.0)).bg("#202020"))
+                .child(view().s(move |s| s.w(w).h(pct(100.0)).bg("#3a6ea5")))
+        },
+    );
+    let window = match window {
+        Ok(w) => w,
+        Err(e) => {
+            println!("frame probe: no window: {e}");
+            return 1;
+        }
+    };
+    thread_local! {
+        static PROBE: RefCell<Option<(Rc<RefCell<Vec<Instant>>>, crate::ui::window::Window)>> =
+            const { RefCell::new(None) };
+    }
+    PROBE.with(|p| *p.borrow_mut() = Some((renders, window)));
+    // The UI thread's delay: closures posted every millisecond, each noting how long it waited.
+    // This thread times the phases: the loop's timers do not fire while posts keep coming.
+    let delays: Arc<Mutex<Vec<(f64, f64)>>> = Arc::default();
+    std::thread::spawn(move || {
+        loop {
+            let posted = Instant::now();
+            let at = posted.duration_since(start).as_secs_f64();
+            if at >= 3.0 {
+                break;
+            }
+            let d = delays.clone();
+            crate::rt::post(move || {
+                d.lock().unwrap().push((at, posted.elapsed().as_secs_f64() * 1000.0));
+            });
+            if at >= 1.5 {
+                crate::rt::post(crate::ui::window::invalidate_all);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        crate::rt::post(move || {
+            let Some((renders, window)) = PROBE.with(|p| p.borrow_mut().take()) else {
+                return;
+            };
+            report(&renders.borrow(), &delays.lock().unwrap(), start);
+            window.close();
+            crate::rt::quit(0);
+        });
+    });
+    crate::rt::run()
+}
+
+/// `--frame-probe`'s figures: renders and the UI thread's delays, per half.
+fn report(renders: &[Instant], delays: &[(f64, f64)], start: Instant) {
+    {
+        let stats = |v: &mut Vec<f64>| -> (f64, f64, f64) {
+            if v.is_empty() {
+                return (0.0, 0.0, 0.0);
+            }
+            v.sort_by(f64::total_cmp);
+            let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            (at(0.5), at(0.95), v[v.len() - 1])
+        };
+        let times: Vec<f64> = renders.iter().map(|t| t.duration_since(start).as_secs_f64()).collect();
+        // Each half without its first 0.2 s (the window settling, the flood starting).
+        for (name, a, b) in [("animating", 0.2, 1.5), ("animating + 1000 renders/s asked", 1.7, 3.0)] {
+            let span: Vec<f64> = times.iter().copied().filter(|t| *t >= a && *t < b).collect();
+            let mut gaps: Vec<f64> = span.windows(2).map(|w| (w[1] - w[0]) * 1000.0).collect();
+            let mut waits: Vec<f64> = delays
+                .iter()
+                .filter(|(t, _)| *t >= a && *t < b)
+                .map(|(_, d)| *d)
+                .collect();
+            let (g50, g95, gmax) = stats(&mut gaps);
+            let (w50, w95, wmax) = stats(&mut waits);
+            println!("frame probe, {name}:");
+            println!(
+                "  {:.1} renders/s, gap p50 {g50:.2}  p95 {g95:.2}  max {gmax:.2} ms",
+                span.len() as f64 / (b - a)
+            );
+            println!("  UI thread delay p50 {w50:.2}  p95 {w95:.2}  max {wmax:.2} ms");
+        }
+    }
+}
