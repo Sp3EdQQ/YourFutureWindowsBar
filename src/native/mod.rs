@@ -1,0 +1,41 @@
+//! Port of `src/native/`: Win32 bindings. The original reached Win32 through FFI from
+//! JavaScript; here the `windows` crate calls it directly.
+
+pub mod actions;
+pub mod app_info;
+pub mod audio_sessions;
+pub mod auto_hide;
+pub mod clocks;
+pub mod desktop;
+pub mod dock_window;
+pub mod drop_target;
+pub mod dwm;
+pub mod file_dialog;
+pub mod gpu_usage;
+pub mod hardware_perf;
+pub mod hid;
+pub mod hotkeys;
+pub mod jump_list;
+pub mod launcher_idle;
+pub mod locale_format;
+pub mod media;
+pub mod monitors;
+pub mod night_light;
+pub mod process_wait;
+pub mod productivity_sound;
+pub mod radios;
+pub mod registry;
+pub mod shell;
+pub mod shell_events;
+pub mod shell_icon;
+pub mod shell_item;
+pub mod status;
+pub mod taskbar_buttons;
+pub mod thermal;
+pub mod tray_host;
+pub mod tray_icon;
+pub mod wic;
+pub mod wide;
+pub mod wifi;
+pub mod win32;
+pub mod win_key;
