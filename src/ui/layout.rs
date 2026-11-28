@@ -648,7 +648,13 @@ pub fn apply_scroll(frame: &mut Frame, offsets: &std::collections::HashMap<u64, 
 pub fn hit(frame: &Frame, x: f32, y: f32) -> Vec<usize> {
     fn walk(frame: &Frame, i: usize, x: f32, y: f32, path: &mut Vec<usize>) -> bool {
         let n = &frame.nodes[i];
-        if n.style.hidden == Some(true) || n.style.opacity == Some(0.0) {
+        // An invisible box is out of reach, unless the hover shows it (a card's close button):
+        // the pointer over it hovers it, so it is there to take the click.
+        let shown_on_hover = [&n.style.hover, &n.style.group_hover]
+            .into_iter()
+            .flatten()
+            .any(|s| s.opacity.is_some_and(|o| o > 0.0));
+        if n.style.hidden == Some(true) || (n.style.opacity == Some(0.0) && !shown_on_hover) {
             return false;
         }
         let inside = n.rect.contains(x, y);
@@ -678,6 +684,25 @@ pub fn hit(frame: &Frame, x: f32, y: f32) -> Vec<usize> {
 mod tests {
     use super::*;
     use crate::ui::node::{column, label, row, view};
+
+    #[test]
+    fn hit_reaches_a_box_the_hover_shows() {
+        use crate::ui::style::StateStyle;
+        // A card's close button, invisible until the card is hovered, and a box invisible for good.
+        let tree = row()
+            .s(|s| s.w(100).h(40).group())
+            .child(view().s(|s| s.w(40).h(40)))
+            .child(view().s(|s| s.w(24).h(24).opacity(0).group_hover(StateStyle::new().opacity(1))))
+            .child(view().s(|s| s.w(24).h(24).opacity(0)));
+        let f = build(tree, 100.0, 40.0);
+        let at = |i: usize| {
+            let r = f.nodes[i].rect;
+            hit(&f, r.x + r.w / 2.0, r.y + r.h / 2.0)
+        };
+        assert_eq!(at(2), vec![0, 2]);
+        // The pointer passes through the box invisible for good, to the row under it.
+        assert_eq!(at(3), vec![0]);
+    }
 
     #[test]
     fn rows_columns_and_flex_like_tarve() {
