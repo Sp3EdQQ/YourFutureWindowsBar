@@ -18,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1232,7 +1232,7 @@ fn render_paced(hwnd: HWND, pace: Pace) {
 /// swap chain).
 fn render_frame(hwnd: HWND, pace: Pace) -> bool {
     let Some(state) = state_of(hwnd) else { return false };
-    let (view, frame) = {
+    let (view, token) = {
         let mut s = state.borrow_mut();
         if s.suspended {
             s.render_posted = false;
@@ -1240,33 +1240,32 @@ fn render_frame(hwnd: HWND, pace: Pace) -> bool {
             return false;
         }
         s.render_posted = false;
-        // The swap chain's frame, taken before anything is built for it.
+        // The swap chain's frame, taken before anything is built for it. A render whose caller
+        // needs it now (`Now`, after its wait) or that waited long enough (`Late`) goes ahead
+        // without one: `Latency::owe` then keeps the count right.
         let latency = s.gfx.as_ref().and_then(|g| g.latency.clone());
-        let ready = match (&latency, pace) {
+        let taken = match (&latency, pace) {
             (None, _) => true,
             (Some(l), Pace::Next) => l.take(0),
             (Some(l), Pace::Now) => l.take(FRAME_WAIT_MS),
-            (Some(l), Pace::Late) => {
-                l.take(0);
-                true
-            }
+            (Some(l), Pace::Late) => l.take(0),
         };
-        if !ready {
+        if !taken && pace == Pace::Next {
             drop(s);
             wait_for_frame(hwnd);
             return false;
         }
         s.stale = false;
         s.pending = false;
-        (s.view.clone(), latency)
+        (s.view.clone(), latency.map(|l| (l, taken)))
     };
     // The view runs with no window borrowed: it may read stores or call window functions.
     CURRENT.with(|c| c.set(Some(hwnd.0 as isize)));
     let root = run_view(&*view);
     CURRENT.with(|c| c.set(None));
     let Some(root) = root else {
-        // Nothing presented: the frame stays for the next render.
-        if let Some(l) = frame {
+        // Nothing presented: a frame taken stays for the next render.
+        if let Some((l, true)) = token {
             l.give_back();
         }
         return false;
@@ -1354,9 +1353,17 @@ fn render_frame(hwnd: HWND, pace: Pace) -> bool {
                 })
             });
             let ended = unsafe { gfx.dc.EndDraw(None, None) };
-            painted
+            let presented = painted
                 .and(ended)
-                .and_then(|_| unsafe { gfx.swapchain.Present(1, DXGI_PRESENT(0)).ok() })
+                .and_then(|_| unsafe { gfx.swapchain.Present(1, DXGI_PRESENT(0)).ok() });
+            // Presented without a frame of its own: the swap chain hands back one count too many.
+            if presented.is_ok()
+                && let Some((l, false)) = &token
+                && gfx.latency.as_ref().is_some_and(|g| Arc::ptr_eq(g, l))
+            {
+                l.owe();
+            }
+            presented
         };
         s.motion = motion.into_inner();
         animating = s.motion.end();
@@ -1375,6 +1382,7 @@ fn render_frame(hwnd: HWND, pace: Pace) -> bool {
             // Device lost (driver update, GPU reset): rebuild on the next frame.
             elog!("[window] paint: {error}");
             s.gfx = None;
+            s.waiting = None;
             s.bitmaps.clear();
             deferred.push(Box::new(move || post_render(hwnd)));
         }
@@ -1542,6 +1550,9 @@ struct Latency {
     handle: HANDLE,
     /// A count the frame thread took for the window that the window has not used yet.
     ready: AtomicBool,
+    /// Frames presented without a count: as many counts as these are surplus when they come
+    /// back, and are dropped (else the swap chain would seem to take frames it cannot).
+    debt: AtomicU32,
 }
 
 // The handle is a kernel object, usable from any thread; it is closed when the last owner drops.
@@ -1560,6 +1571,7 @@ impl Latency {
                 Arc::new(Latency {
                     handle,
                     ready: AtomicBool::new(false),
+                    debt: AtomicU32::new(0),
                 })
             })
         }
@@ -1575,12 +1587,36 @@ impl Latency {
             // In short slices: the frame thread may take the count meanwhile and hand it over.
             let left = wait_ms.saturating_sub(start.elapsed().as_millis() as u32);
             if unsafe { WaitForSingleObject(self.handle, left.min(4)) } == WAIT_OBJECT_0 {
+                if self.settle() {
+                    continue;
+                }
                 return true;
             }
             if left <= 4 {
                 return self.ready.swap(false, Ordering::AcqRel);
             }
         }
+    }
+
+    /// A frame was presented without a count of its own.
+    fn owe(&self) {
+        self.debt.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A count just taken pays off a frame presented without one: true if it did (it is not a
+    /// frame the swap chain can take).
+    fn settle(&self) -> bool {
+        let mut d = self.debt.load(Ordering::Acquire);
+        while d > 0 {
+            match self
+                .debt
+                .compare_exchange(d, d - 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => d = now,
+            }
+        }
+        false
     }
 
     /// A frame taken but not presented (the view failed): the next render takes it.
@@ -1736,6 +1772,10 @@ fn frame_thread() {
             }
         } else if r != WAIT_FAILED && (first..handles.len()).contains(&signalled) {
             let (h, l, _) = &waited[signalled - first];
+            // A surplus count (a frame went out without one): the window waits on.
+            if l.as_ref().is_some_and(|l| l.settle()) {
+                continue;
+            }
             if let Some(l) = l {
                 l.ready.store(true, Ordering::Release);
             }
@@ -2592,6 +2632,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     {
                         elog!("[window] resize: {error}");
                         s.gfx = None;
+                        s.waiting = None;
                     }
                 }
             }
@@ -2601,7 +2642,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED => {
             let dpi = (wp.0 & 0xffff) as f32;
             state.borrow_mut().scale = dpi / 96.0;
-            state.borrow_mut().gfx = None;
+            {
+                // New graphics at the new DPI; a wait on the old swap chain is over.
+                let mut s = state.borrow_mut();
+                s.gfx = None;
+                s.waiting = None;
+            }
             let r = unsafe { &*(lp.0 as *const RECT) };
             unsafe {
                 let _ = SetWindowPos(
