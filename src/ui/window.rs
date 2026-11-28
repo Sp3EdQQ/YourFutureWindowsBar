@@ -748,8 +748,19 @@ pub fn close_all() {
     WINDOWS.with(|w| w.borrow_mut().clear());
 }
 
+thread_local! {
+    /// How many times `invalidate_all` ran (`--dock-bench` counts them).
+    static INVALIDATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times every window was asked to render again so far (`--dock-bench`).
+pub fn invalidations() -> u64 {
+    INVALIDATIONS.with(Cell::get)
+}
+
 /// Every open window re-runs its view: what a store change does.
 pub fn invalidate_all() {
+    INVALIDATIONS.with(|n| n.set(n.get() + 1));
     let hwnds: Vec<isize> = WINDOWS.with(|w| w.borrow().keys().copied().collect());
     for h in hwnds {
         let hwnd = HWND(h as *mut _);
