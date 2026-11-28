@@ -3,8 +3,10 @@
 //! Each window owns a view function. It is re-run when the window is invalidated (any store
 //! change invalidates every window, as Tarve's stores re-render), laid out, and painted with
 //! Direct2D into a DirectComposition swap chain, so the window has per-pixel alpha (rounded,
-//! translucent docks) and the GPU composes it. Transitions run on vsync: a frame thread waits on
-//! `DwmFlush` and wakes the windows that are animating.
+//! translucent docks) and the GPU composes it. Frames are paced by the display: a window renders
+//! when its swap chain can take a frame (its frame latency object, see `Latency`), at once if the
+//! last frame is on screen, else when it gets there, so the UI thread never waits in `Present` and
+//! a busy window renders once a refresh. Transitions run on the same clock.
 //!
 //! Input follows the DOM: the hovered chain gets `hover` styles and `onHover`; the pressed chain
 //! gets `active`; a press and release on the same element is a click. A press on a `draggable`
@@ -16,10 +18,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
@@ -38,12 +43,16 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISurface,
-    IDXGISwapChain1,
+    IDXGISwapChain1, IDXGISwapChain2,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -142,6 +151,9 @@ struct FileDrag {
 
 struct Gfx {
     swapchain: IDXGISwapChain1,
+    /// The swap chain's frame latency object (None where it could not be made: `Present` then
+    /// paces the window, blocking, as before).
+    latency: Option<Arc<Latency>>,
     dc: ID2D1DeviceContext,
     rt: ID2D1RenderTarget,
     target: Option<ID2D1Bitmap1>,
@@ -172,6 +184,11 @@ struct WinState {
     middle: Vec<u64>,
     tracking: bool,
     render_posted: bool,
+    /// A render is wanted (data changed, or an animation's next frame) and has not run yet.
+    pending: bool,
+    /// Since when the frame thread waits for this window's swap chain to take a frame
+    /// (`wait_for_frame`).
+    waiting: Option<Instant>,
     /// Data changed while the window was hidden: it renders again before it shows.
     stale: bool,
     /// Cloaked by its owner (an auto-hidden dock): nothing it draws can be seen, so it does not
@@ -219,9 +236,8 @@ thread_local! {
     static EVENT_WINDOW: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
-/// Renders the window whose view is running once more at the next frame (vsync): a view that
-/// eases something itself, frame by frame. Only from a view: the frame clock waits on DwmFlush,
-/// which returns promptly only while something (this render's Present) changes the screen.
+/// Renders the window whose view is running once more at its next frame (when the frame drawn
+/// now is on screen): a view that eases something itself, frame by frame.
 pub fn request_animation_frame() {
     if let Some(h) = CURRENT.with(Cell::get) {
         request_frame(HWND(h as *mut _));
@@ -870,6 +886,8 @@ pub fn open(options: WindowOptions, view: impl Fn() -> El + 'static) -> Result<W
         middle: Vec::new(),
         tracking: false,
         render_posted: false,
+        pending: false,
+        waiting: None,
         stale: false,
         suspended: false,
         sizes: HashMap::new(),
@@ -991,7 +1009,7 @@ fn create_gfx(hwnd: HWND, size: (u32, u32), scale: f32) -> Result<Gfx> {
         }
         let adapter = dxgi.GetAdapter()?;
         let factory: IDXGIFactory2 = adapter.GetParent()?;
-        let desc = DXGI_SWAP_CHAIN_DESC1 {
+        let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0.max(1),
             Height: size.1.max(1),
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1001,9 +1019,25 @@ fn create_gfx(hwnd: HWND, size: (u32, u32), scale: f32) -> Result<Gfx> {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
             ..Default::default()
         };
-        let swapchain = factory.CreateSwapChainForComposition(&device, &desc, None::<&IDXGIOutput>)?;
+        // With a frame latency object the window renders when the swap chain can take a frame
+        // instead of blocking in Present; without one (it could not be made) Present paces it.
+        let waitable = factory
+            .CreateSwapChainForComposition(&device, &desc, None::<&IDXGIOutput>)
+            .ok()
+            .and_then(|sc| Latency::of(&sc).map(|l| (sc, l)));
+        let (swapchain, latency) = match waitable {
+            Some((sc, l)) => (sc, Some(l)),
+            None => {
+                desc.Flags = 0;
+                (
+                    factory.CreateSwapChainForComposition(&device, &desc, None::<&IDXGIOutput>)?,
+                    None,
+                )
+            }
+        };
         let d2d_device = d2d().CreateDevice(&dxgi)?;
         let dc = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
         let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
@@ -1015,6 +1049,7 @@ fn create_gfx(hwnd: HWND, size: (u32, u32), scale: f32) -> Result<Gfx> {
         let rt: ID2D1RenderTarget = dc.cast()?;
         let mut gfx = Gfx {
             swapchain,
+            latency,
             dc,
             rt,
             target: None,
@@ -1053,13 +1088,14 @@ fn resize_gfx(gfx: &mut Gfx, size: (u32, u32), scale: f32) -> Result<()> {
     unsafe {
         gfx.dc.SetTarget(None);
         gfx.target = None;
-        gfx.swapchain.ResizeBuffers(
-            2,
-            size.0.max(1),
-            size.1.max(1),
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            DXGI_SWAP_CHAIN_FLAG(0),
-        )?;
+        // The flags the swap chain was made with.
+        let flags = if gfx.latency.is_some() {
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        } else {
+            DXGI_SWAP_CHAIN_FLAG(0)
+        };
+        gfx.swapchain
+            .ResizeBuffers(2, size.0.max(1), size.1.max(1), DXGI_FORMAT_B8G8R8A8_UNORM, flags)?;
     }
     attach_target(gfx, scale)
 }
@@ -1164,18 +1200,39 @@ fn paint_now(
     p
 }
 
+/// How a render waits for its window's swap chain to take a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Now if the swap chain takes a frame, else when it does: the frame thread wakes the window
+    /// (data changed, the pointer moved, an animation's next frame).
+    Next,
+    /// Now, after waiting up to `FRAME_WAIT_MS` for the swap chain: the caller wants the picture
+    /// before it goes on (a resize, a click, a window coming back).
+    Now,
+    /// Now, ready or not: the swap chain was waited for long enough.
+    Late,
+}
+
+/// How long a `Pace::Now` render waits for the swap chain (a frame at 30 Hz, and some).
+const FRAME_WAIT_MS: u32 = 40;
+
 fn render(hwnd: HWND) {
+    render_paced(hwnd, Pace::Now);
+}
+
+fn render_paced(hwnd: HWND, pace: Pace) {
     let started = frame_stats_on().then(Instant::now);
-    let drawn = render_frame(hwnd);
+    let drawn = render_frame(hwnd, pace);
     if let Some(t) = started.filter(|_| drawn) {
         note_frame(hwnd, t.elapsed().as_secs_f64() * 1000.0);
     }
 }
 
-/// One frame of the window; false when it drew nothing (suspended, gone).
-fn render_frame(hwnd: HWND) -> bool {
+/// One frame of the window; false when it drew nothing (suspended, gone, or waiting for its
+/// swap chain).
+fn render_frame(hwnd: HWND, pace: Pace) -> bool {
     let Some(state) = state_of(hwnd) else { return false };
-    let view = {
+    let (view, frame) = {
         let mut s = state.borrow_mut();
         if s.suspended {
             s.render_posted = false;
@@ -1183,14 +1240,37 @@ fn render_frame(hwnd: HWND) -> bool {
             return false;
         }
         s.render_posted = false;
+        // The swap chain's frame, taken before anything is built for it.
+        let latency = s.gfx.as_ref().and_then(|g| g.latency.clone());
+        let ready = match (&latency, pace) {
+            (None, _) => true,
+            (Some(l), Pace::Next) => l.take(0),
+            (Some(l), Pace::Now) => l.take(FRAME_WAIT_MS),
+            (Some(l), Pace::Late) => {
+                l.take(0);
+                true
+            }
+        };
+        if !ready {
+            drop(s);
+            wait_for_frame(hwnd);
+            return false;
+        }
         s.stale = false;
-        s.view.clone()
+        s.pending = false;
+        (s.view.clone(), latency)
     };
     // The view runs with no window borrowed: it may read stores or call window functions.
     CURRENT.with(|c| c.set(Some(hwnd.0 as isize)));
     let root = run_view(&*view);
     CURRENT.with(|c| c.set(None));
-    let Some(root) = root else { return false };
+    let Some(root) = root else {
+        // Nothing presented: the frame stays for the next render.
+        if let Some(l) = frame {
+            l.give_back();
+        }
+        return false;
+    };
     let mut deferred: Vec<Box<dyn FnOnce()>> = Vec::new();
     let animating;
     {
@@ -1235,7 +1315,13 @@ fn render_frame(hwnd: HWND) -> bool {
         s.sizes = seen;
         if s.gfx.is_none() {
             match create_gfx(hwnd, s.size, s.scale) {
-                Ok(g) => s.gfx = Some(g),
+                Ok(g) => {
+                    // A new swap chain takes its first frame at once: this one.
+                    if let Some(l) = &g.latency {
+                        l.take(0);
+                    }
+                    s.gfx = Some(g)
+                }
                 Err(error) => {
                     elog!("[window] graphics: {error}");
                     s.frame = Some(frame);
@@ -1446,11 +1532,95 @@ fn scroll_to(hwnd: HWND, ident: u64, offset: f32) {
     }
 }
 
-// ---------------------------------------------------------------- vsync frames
+// ---------------------------------------------------------------- frames, paced by the display
+
+/// A swap chain's frame latency object: a semaphore DXGI releases each time a presented frame
+/// reaches the screen. One count is one frame the swap chain can take without `Present` waiting.
+/// A window takes a count before it renders (`take`): on the UI thread when one is there already,
+/// else the frame thread waits for it and hands it over (`ready`, WM_FRAME).
+struct Latency {
+    handle: HANDLE,
+    /// A count the frame thread took for the window that the window has not used yet.
+    ready: AtomicBool,
+}
+
+// The handle is a kernel object, usable from any thread; it is closed when the last owner drops.
+unsafe impl Send for Latency {}
+unsafe impl Sync for Latency {}
+
+impl Latency {
+    /// The frame latency object of a swap chain made with FRAME_LATENCY_WAITABLE_OBJECT, with at
+    /// most one frame queued (as `SetMaximumFrameLatency(1)` on the device did before).
+    fn of(swapchain: &IDXGISwapChain1) -> Option<Arc<Latency>> {
+        let sc: IDXGISwapChain2 = swapchain.cast().ok()?;
+        unsafe {
+            sc.SetMaximumFrameLatency(1).ok()?;
+            let handle = sc.GetFrameLatencyWaitableObject();
+            (!handle.is_invalid()).then(|| {
+                Arc::new(Latency {
+                    handle,
+                    ready: AtomicBool::new(false),
+                })
+            })
+        }
+    }
+
+    /// Takes the swap chain's next frame, waiting up to `wait_ms` for it; false if it has none.
+    fn take(&self, wait_ms: u32) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.ready.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            // In short slices: the frame thread may take the count meanwhile and hand it over.
+            let left = wait_ms.saturating_sub(start.elapsed().as_millis() as u32);
+            if unsafe { WaitForSingleObject(self.handle, left.min(4)) } == WAIT_OBJECT_0 {
+                return true;
+            }
+            if left <= 4 {
+                return self.ready.swap(false, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// A frame taken but not presented (the view failed): the next render takes it.
+    fn give_back(&self) {
+        self.ready.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for Latency {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// WM_FRAME's wParam: the window has no swap chain to wait on and the screen was composed.
+const FRAME_TICK: usize = 0;
+/// The swap chain took a frame for the window (`Latency::ready`).
+const FRAME_READY: usize = 1;
+/// The window waited past `FRAME_DEADLINE`: it renders anyway.
+const FRAME_LATE: usize = 2;
+
+/// How long a window waits for its swap chain before it renders anyway: a frame that never
+/// reaches the screen must not stop the window.
+const FRAME_DEADLINE: Duration = Duration::from_millis(100);
+
+/// A window waiting for a frame: its swap chain's latency object (None: it has none, it waits
+/// for the next composition as all windows did before), since when.
+struct Waiter {
+    latency: Option<Arc<Latency>>,
+    since: Instant,
+}
+
+type Waiting = Vec<(isize, Option<Arc<Latency>>, Instant)>;
 
 struct Frames {
-    waiting: Mutex<HashSet<isize>>,
-    wake: Condvar,
+    waiting: Mutex<HashMap<isize, Waiter>>,
+    /// Wakes the frame thread when a window starts waiting (an auto-reset event; 0 if none).
+    wake: isize,
 }
 
 fn frames() -> &'static Frames {
@@ -1458,44 +1628,160 @@ fn frames() -> &'static Frames {
     FRAMES.get_or_init(|| {
         std::thread::Builder::new()
             .name("frames".into())
-            .spawn(|| {
-                let f = frames();
-                loop {
-                    {
-                        let mut w = f.waiting.lock().unwrap_or_else(|e| e.into_inner());
-                        while w.is_empty() {
-                            w = f.wake.wait(w).unwrap_or_else(|e| e.into_inner());
-                        }
-                    }
-                    // The next composition (vsync).
-                    unsafe {
-                        if DwmFlush().is_err() {
-                            std::thread::sleep(std::time::Duration::from_millis(16));
-                        }
-                    }
-                    let due: Vec<isize> = f.waiting.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
-                    for h in due {
-                        unsafe {
-                            let _ = PostMessageW(HWND(h as *mut _), WM_FRAME, WPARAM(0), LPARAM(0));
-                        }
-                    }
-                }
-            })
+            .spawn(frame_thread)
             .expect("frame thread");
+        let wake = unsafe { CreateEventW(None, false, false, None) }.map_or(0, |h| h.0 as isize);
         Frames {
-            waiting: Mutex::new(HashSet::new()),
-            wake: Condvar::new(),
+            waiting: Mutex::new(HashMap::new()),
+            wake,
         }
     })
 }
 
-fn request_frame(hwnd: HWND) {
+impl Frames {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<isize, Waiter>> {
+        self.waiting.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Window `h` stops waiting (unless it waits again on another swap chain by now) and is woken.
+    fn wake_window(&self, h: isize, latency: &Option<Arc<Latency>>, kind: usize) {
+        {
+            let mut w = self.lock();
+            let same = w.get(&h).is_some_and(|x| match (&x.latency, latency) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            });
+            if same {
+                w.remove(&h);
+            }
+        }
+        unsafe {
+            let _ = PostMessageW(HWND(h as *mut _), WM_FRAME, WPARAM(kind), LPARAM(0));
+        }
+    }
+
+    /// Windows without a swap chain to wait on: woken once a frame has gone by.
+    fn tick(&self, plain: &Waiting) {
+        for (h, l, _) in plain {
+            self.wake_window(*h, l, FRAME_TICK);
+        }
+    }
+}
+
+/// The frame thread: waits on the swap chains of the windows that want a frame, and wakes each
+/// window when its swap chain can take one.
+fn frame_thread() {
     let f = frames();
-    f.waiting
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(hwnd.0 as isize);
-    f.wake.notify_one();
+    let wake = HANDLE(f.wake as *mut _);
+    loop {
+        let list: Waiting = f.lock().iter().map(|(h, w)| (*h, w.latency.clone(), w.since)).collect();
+        if list.is_empty() {
+            if f.wake != 0 {
+                unsafe { WaitForSingleObject(wake, INFINITE) };
+            } else {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            continue;
+        }
+        let (with, plain): (Waiting, Waiting) = list.into_iter().partition(|(_, l, _)| l.is_some());
+        // A frame taken earlier and not used yet: that window can render now.
+        let held = with
+            .iter()
+            .find(|(_, l, _)| l.as_ref().is_some_and(|l| l.ready.load(Ordering::Acquire)));
+        if let Some((h, l, _)) = held {
+            f.wake_window(*h, l, FRAME_READY);
+            continue;
+        }
+        if with.is_empty() {
+            // No swap chain to wait on: the next composition.
+            unsafe {
+                if DwmFlush().is_err() {
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+            }
+            f.tick(&plain);
+            continue;
+        }
+        let mut handles: Vec<HANDLE> = Vec::with_capacity(with.len().min(63) + 1);
+        if f.wake != 0 {
+            handles.push(wake);
+        }
+        let first = handles.len();
+        // WaitForMultipleObjects takes at most 64 handles; the rest wait for a later turn.
+        let waited = &with[..with.len().min(63)];
+        handles.extend(waited.iter().filter_map(|(_, l, _)| l.as_ref().map(|l| l.handle)));
+        let now = Instant::now();
+        let due = waited
+            .iter()
+            .map(|(_, _, since)| *since + FRAME_DEADLINE)
+            .min()
+            .unwrap_or(now);
+        let mut ms = due.saturating_duration_since(now).as_millis() as u32 + 1;
+        if !plain.is_empty() {
+            ms = ms.min(16);
+        }
+        if f.wake == 0 {
+            ms = ms.min(4);
+        }
+        let r = unsafe { WaitForMultipleObjects(&handles, false, ms) };
+        let signalled = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
+        if r == WAIT_TIMEOUT {
+            f.tick(&plain);
+            let now = Instant::now();
+            for (h, l, since) in waited {
+                if now >= *since + FRAME_DEADLINE {
+                    f.wake_window(*h, l, FRAME_LATE);
+                }
+            }
+        } else if r != WAIT_FAILED && (first..handles.len()).contains(&signalled) {
+            let (h, l, _) = &waited[signalled - first];
+            if let Some(l) = l {
+                l.ready.store(true, Ordering::Release);
+            }
+            f.wake_window(*h, l, FRAME_READY);
+            f.tick(&plain);
+        } else if r == WAIT_FAILED || signalled >= handles.len() {
+            // A wait that cannot work (a handle gone): every waiting window renders now.
+            for (h, l, _) in with.iter().chain(plain.iter()) {
+                f.wake_window(*h, l, FRAME_LATE);
+            }
+        }
+        // Else the wake event: a window started waiting; look again.
+    }
+}
+
+/// Renders the window when its swap chain can take a frame: a render that could not have one
+/// now, or an animation's next frame.
+fn wait_for_frame(hwnd: HWND) {
+    let Some(state) = state_of(hwnd) else { return };
+    let latency = {
+        let mut s = state.borrow_mut();
+        s.pending = true;
+        // Already waiting, unless the frame thread lost it (a WM_FRAME that never came).
+        if s.waiting.is_some_and(|t| t.elapsed() < FRAME_DEADLINE * 3) {
+            return;
+        }
+        s.waiting = Some(Instant::now());
+        s.gfx.as_ref().and_then(|g| g.latency.clone())
+    };
+    let f = frames();
+    f.lock().insert(
+        hwnd.0 as isize,
+        Waiter {
+            latency,
+            since: Instant::now(),
+        },
+    );
+    if f.wake != 0 {
+        unsafe {
+            let _ = SetEvent(HANDLE(f.wake as *mut _));
+        }
+    }
+}
+
+fn request_frame(hwnd: HWND) {
+    wait_for_frame(hwnd);
 }
 
 // ---------------------------------------------------------------- input
@@ -2269,9 +2555,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
-        WM_RENDER | WM_FRAME => {
-            note_cause(if msg == WM_FRAME { "frame" } else { "data" });
-            render(hwnd);
+        WM_RENDER => {
+            note_cause("data");
+            render_paced(hwnd, Pace::Next);
+            LRESULT(0)
+        }
+        WM_FRAME => {
+            // Rendered meanwhile (a click, a resize): nothing more to draw.
+            let pending = {
+                let mut s = state.borrow_mut();
+                s.waiting = None;
+                s.pending
+            };
+            if pending {
+                note_cause("frame");
+                render_paced(hwnd, if wp.0 == FRAME_LATE { Pace::Late } else { Pace::Next });
+            }
             LRESULT(0)
         }
         WM_PAINT => {
