@@ -10,6 +10,24 @@ The interface is in Polish.
 > [PORTING.md](PORTING.md) maps every file of the TypeScript original to its Rust port, records
 > the technical decisions, and lists the features added on top of the original.
 
+## Download
+
+Get `windows-bar-rs.exe` from the
+[latest release](https://github.com/Sp3EdQQ/YourFutureWindowsBar/releases/latest) and run it. It is
+one portable exe for Windows 11 x64: no installer, and nothing else to install (neither Rust nor
+the Visual C++ runtime). Running it starts the dock and hides Windows' taskbar.
+
+- The exe is not signed, so on first run SmartScreen may say "Windows protected your PC". Click
+  **More info**, then **Run anyway**. The release also has a `.sha256` file to compare with
+  `Get-FileHash windows-bar-rs.exe`.
+- To quit, right-click an empty spot on the dock and choose **Zamknij WindowsBar**, or run
+  `windows-bar-rs.exe --quit`. Windows' taskbar comes back when the dock closes; if it ever does
+  not, run `windows-bar-rs.exe --restore`.
+- Settings live in `%APPDATA%\windows-bar-rs` (see [Files](#files)), not next to the exe.
+- Move the exe to a folder of its own before you turn on "start with Windows": the autostart entry
+  starts the exe from where it is.
+- To build it yourself, see [Requirements](#requirements) and [Build and run](#build-and-run).
+
 ## Features
 
 **The dock**
@@ -133,6 +151,12 @@ cargo run -- --dock-capture dock.png
 
 Code style: `rustfmt` with `max_width = 120` ([rustfmt.toml](rustfmt.toml)). Code comments are in
 English, the user interface is in Polish.
+
+`build.rs` embeds the icon (`assets/icon.ico`) and the version from `Cargo.toml` into the exe.
+GitHub Actions builds the release exe on every push and pull request to `master`
+([build.yml](.github/workflows/build.yml)). Pushing a tag that matches the version in `Cargo.toml`,
+such as `v0.1.0`, publishes a GitHub Release with the exe and its checksum
+([release.yml](.github/workflows/release.yml)).
 
 ### Layout
 

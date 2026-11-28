@@ -1,0 +1,117 @@
+# Builds windows-bar-rs.exe and publishes it.
+#   - A pushed tag `v*` (it must match the version in Cargo.toml, e.g. v0.1.0) creates a GitHub
+#     Release for that tag with windows-bar-rs.exe and windows-bar-rs.exe.sha256 attached.
+#   - Run by hand (workflow_dispatch) on a branch, it uploads the same files as a workflow
+#     artifact instead.
+#
+# The exe is built with the GNU toolchain, the same one the README tells developers to use. It
+# imports only DLLs that ship with Windows (msvcrt.dll included), so it needs no Visual C++
+# runtime. `link-self-contained=yes` makes rustc link with its bundled MinGW rather than whatever
+# gcc the runner has on PATH.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -C link-self-contained=yes
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust (stable, GNU toolchain)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --no-self-update
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Toolchain version
+        id: rust
+        shell: bash
+        run: |
+          rustc -vV
+          echo "hash=$(rustc -vV | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Check that the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+          if ($env:TAG -ne "v$version") {
+            throw "Tag $env:TAG does not match the version in Cargo.toml ($version)."
+          }
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-gnu-${{ steps.rust.outputs.hash }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-gnu-${{ steps.rust.outputs.hash }}-
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = Join-Path $PWD out
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item target/release/windows-bar-rs.exe $out
+          $hash = (Get-FileHash (Join-Path $out windows-bar-rs.exe) -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $out windows-bar-rs.exe.sha256), "$hash  windows-bar-rs.exe`n")
+          $notes = @(
+            '`windows-bar-rs.exe` is the whole app: one portable exe for Windows 11 x64, with no installer.'
+            'Windows SmartScreen warns about it because it is not signed: click **More info**, then **Run anyway**.'
+            ''
+            "SHA-256: ``$hash``"
+            ''
+          ) -join "`n"
+          [IO.File]::WriteAllText((Join-Path $out notes.md), $notes)
+          "SHA-256 of windows-bar-rs.exe: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Publish the GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          files=(out/windows-bar-rs.exe out/windows-bar-rs.exe.sha256)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            args=(--title "$TAG" --notes-file out/notes.md --generate-notes --verify-tag)
+            if [[ "$TAG" == *-* ]]; then args+=(--prerelease); fi
+            gh release create "$TAG" "${files[@]}" "${args[@]}"
+          fi
+
+      - name: Upload the exe as a workflow artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-bar-rs-${{ github.sha }}
+          path: |
+            out/windows-bar-rs.exe
+            out/windows-bar-rs.exe.sha256
+          if-no-files-found: error
