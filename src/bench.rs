@@ -18,8 +18,8 @@ use std::time::Instant;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, ID2D1DeviceContext,
-    ID2D1RenderTarget,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_MAP_OPTIONS_READ, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -91,6 +91,40 @@ pub fn dock_bench(frames: usize) -> i32 {
 struct GpuTarget {
     dc: ID2D1DeviceContext,
     rt: ID2D1RenderTarget,
+    bitmap: ID2D1Bitmap1,
+    size: (u32, u32),
+    dpi: f32,
+}
+
+impl GpuTarget {
+    /// The target's pixels (premultiplied BGRA, row by row), copied back from video memory.
+    fn pixels(&self) -> windows::core::Result<Vec<u8>> {
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: self.dpi,
+                dpiY: self.dpi,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                colorContext: ManuallyDrop::new(None),
+            };
+            let (w, h) = self.size;
+            let copy = self
+                .dc
+                .CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props)?;
+            copy.CopyFromBitmap(None, &self.bitmap, None)?;
+            let map = copy.Map(D2D1_MAP_OPTIONS_READ)?;
+            let mut out = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(map.bits.add((y * map.pitch) as usize), (w * 4) as usize);
+                out.extend_from_slice(row);
+            }
+            copy.Unmap()?;
+            Ok(out)
+        }
+    }
 }
 
 fn gpu_target(width: u32, height: u32, dpi: f32) -> windows::core::Result<GpuTarget> {
@@ -132,7 +166,13 @@ fn gpu_target(width: u32, height: u32, dpi: f32) -> windows::core::Result<GpuTar
         dc.SetTarget(&bitmap);
         dc.SetDpi(dpi, dpi);
         let rt = dc.cast()?;
-        Ok(GpuTarget { dc, rt })
+        Ok(GpuTarget {
+            dc,
+            rt,
+            bitmap,
+            size: (width, height),
+            dpi,
+        })
     }
 }
 
@@ -218,7 +258,7 @@ fn run(view: &dyn Fn() -> El, frames: usize, w: f32, h: f32, dpi: f32) -> window
         rerenders as f64 / counted.max(1) as f64
     );
     if let Some(dir) = std::env::var_os("WINDOWSBAR_RS_BENCH_PNG") {
-        pictures(view, std::path::Path::new(&dir), w, h, dpi, &mut sizes)?;
+        pictures(view, std::path::Path::new(&dir), w, h, dpi, &mut sizes, &target)?;
     }
     bench_pointer(RowId::Dock, None);
     Ok(())
@@ -232,6 +272,7 @@ fn pictures(
     h: f32,
     dpi: f32,
     sizes: &mut HashMap<u64, (f32, f32)>,
+    gpu: &GpuTarget,
 ) -> windows::core::Result<()> {
     use crate::ui::color::Color;
     use crate::ui::d2d::{offscreen, save_png};
@@ -261,17 +302,47 @@ fn pictures(
             std::thread::sleep(std::time::Duration::from_millis(6));
         }
         let Some(frame) = last else { continue };
-        let target = offscreen((w * scale) as u32, (h * scale) as u32, dpi)?;
-        let mut bitmaps = BitmapCache::default();
-        unsafe {
-            target.target.BeginDraw();
-            target.target.Clear(Some(&fill.d2d()));
+        // The same frame also with every rounded clip as a layer: the two must match.
+        for (suffix, layers) in [("", false), ("-layers", true)] {
+            crate::ui::render::set_layer_clips(layers);
+            let target = offscreen((w * scale) as u32, (h * scale) as u32, dpi)?;
+            let mut bitmaps = BitmapCache::default();
+            unsafe {
+                target.target.BeginDraw();
+                target.target.Clear(Some(&fill.d2d()));
+            }
+            Painter::new(&target.target, &mut bitmaps)?.paint(&frame, &plain)?;
+            unsafe { target.target.EndDraw(None, None)? };
+            let path = dir.join(format!("bench-{name}{suffix}.png"));
+            save_png(&target.bitmap, &path)?;
+            println!("  wrote {}", path.display());
         }
-        Painter::new(&target.target, &mut bitmaps)?.paint(&frame, &plain)?;
-        unsafe { target.target.EndDraw(None, None)? };
-        let path = dir.join(format!("bench-{name}.png"));
-        save_png(&target.bitmap, &path)?;
-        println!("  wrote {}", path.display());
+        // And on the GPU, as the window draws: both ways, compared byte for byte.
+        let mut drawn = Vec::new();
+        for layers in [false, true] {
+            crate::ui::render::set_layer_clips(layers);
+            let mut bitmaps = BitmapCache::default();
+            unsafe {
+                gpu.dc.BeginDraw();
+                gpu.dc.Clear(Some(&fill.d2d()));
+            }
+            Painter::new(&gpu.rt, &mut bitmaps)?.paint(&frame, &plain)?;
+            unsafe { gpu.dc.EndDraw(None, None)? };
+            drawn.push(gpu.pixels()?);
+        }
+        crate::ui::render::set_layer_clips(false);
+        let differ = drawn[0]
+            .chunks(4)
+            .zip(drawn[1].chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        let most = drawn[0]
+            .iter()
+            .zip(&drawn[1])
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        println!("  {name}: GPU, rounded clips as drawn vs all as layers: {differ} px differ (most {most})");
     }
     Ok(())
 }

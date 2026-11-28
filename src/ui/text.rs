@@ -427,6 +427,33 @@ pub fn measure(text: &str, style: &TextStyle, max_width: f32) -> (f32, f32) {
     (m.width.ceil(), lines * style.size * style.line_height)
 }
 
+/// Where the glyphs of `text` laid out `max_width` wide may reach, from the layout's origin: its
+/// box (`max_width` across, its line boxes down) widened by the glyphs' overhang (italics,
+/// accents, a line longer than the box) and a quarter of the size under the last line, for
+/// descenders below a tight line box. None if DirectWrite cannot tell.
+pub fn ink(text: &str, style: &TextStyle, max_width: f32) -> Option<super::layout::Rect> {
+    let layout = layout(text, style, max_width).ok()?;
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m) }.ok()?;
+    // Overhangs past the layout box's left, top and right edges (its height is unbounded, so
+    // its bottom overhang tells nothing).
+    let o = unsafe { layout.GetOverhangMetrics() }.ok()?;
+    let lines = m.lineCount.max(1) as f32;
+    let x0 = (-o.left).min(0.0);
+    let y0 = (-o.top).min(0.0);
+    let x1 = max_width + o.right.max(0.0);
+    let y1 = lines * style.size * style.line_height + style.size * 0.25;
+    [x0, y0, x1, y1]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(super::layout::Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
+}
+
 /// How far `text` advances on one line, trailing spaces included (a caret after it).
 pub fn advance(text: &str, style: &TextStyle) -> f32 {
     if text.is_empty() {

@@ -3,14 +3,14 @@
 //! text, images and SVG shapes, box shadows. Works on any `ID2D1RenderTarget` (window or
 //! offscreen).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::ManuallyDrop;
 
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE,
-    D2D1_FILL_MODE_WINDING, D2D1_PIXEL_FORMAT,
+    D2D1_FILL_MODE_WINDING, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE, D2D1_ARC_SIZE_SMALL,
@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS_NONE, D2D1_LAYER_PARAMETERS,
     D2D1_LINE_JOIN_BEVEL, D2D1_LINE_JOIN_MITER, D2D1_LINE_JOIN_ROUND, D2D1_QUADRATIC_BEZIER_SEGMENT, D2D1_ROUNDED_RECT,
     D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1PathGeometry, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap, ID2D1Factory, ID2D1Geometry, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Interface, Result};
@@ -33,18 +33,162 @@ use super::style::{Radius, Shadow, StateStyle, Transform};
 use super::svg::{Geometry, LineCap, LineJoin, Paint, Seg, Svg};
 use super::text;
 
-/// Direct2D bitmaps of `Pixels`, by id; valid for one render target (cleared on device loss).
+/// What a render target keeps between frames: Direct2D bitmaps of `Pixels` (by id), SVG shapes
+/// made into geometry and gradient brushes (by content). Views build their icons, charts and
+/// gradients anew every frame; each is turned into Direct2D objects once while it stays drawn.
+/// Valid for one render target (cleared on device loss).
 #[derive(Default)]
 pub struct BitmapCache {
     bitmaps: HashMap<u64, ID2D1Bitmap>,
     /// Ids drawn this frame: the rest are dropped after it.
     used: Vec<u64>,
+    /// SVG shapes' geometry by a hash of the shape (its geometry kept to tell collisions apart).
+    shapes: HashMap<u64, (Geometry, ID2D1Geometry)>,
+    shapes_used: HashSet<u64>,
+    /// Stroke styles by cap, join and dash pattern.
+    strokes: HashMap<(u8, u8, Vec<u32>), ID2D1StrokeStyle>,
+    /// Linear gradient brushes by their stops and line (bit patterns).
+    gradients: HashMap<Vec<u32>, ID2D1LinearGradientBrush>,
+    gradients_used: HashSet<Vec<u32>>,
 }
 
 impl BitmapCache {
     pub fn clear(&mut self) {
         self.bitmaps.clear();
+        self.shapes.clear();
+        self.strokes.clear();
+        self.gradients.clear();
     }
+}
+
+thread_local! {
+    /// Every rounded clip as a layer, as before the shortcut (`--dock-bench` draws its pictures
+    /// both ways, to show that the shortcut changes no pixel).
+    static LAYER_CLIPS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `--dock-bench`: every rounded clip drawn as a layer (`true`), or as it is drawn normally.
+pub fn set_layer_clips(on: bool) {
+    LAYER_CLIPS.with(|c| c.set(on));
+}
+
+/// A hash of an SVG shape's geometry (coordinates by their bits).
+fn geometry_key(g: &Geometry) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    fn put(h: &mut DefaultHasher, tag: u8, values: &[f32]) {
+        tag.hash(h);
+        for v in values {
+            v.to_bits().hash(h);
+        }
+    }
+    let mut h = DefaultHasher::new();
+    match g {
+        Geometry::Path(segs) => {
+            put(&mut h, 0, &[]);
+            for s in segs {
+                match *s {
+                    Seg::Move(x, y) => put(&mut h, 1, &[x, y]),
+                    Seg::Line(x, y) => put(&mut h, 2, &[x, y]),
+                    Seg::Cubic(a, b, c, d, e, f) => put(&mut h, 3, &[a, b, c, d, e, f]),
+                    Seg::Quad(a, b, c, d) => put(&mut h, 4, &[a, b, c, d]),
+                    Seg::Arc(rx, ry, rot, large, sweep, x, y) => {
+                        put(&mut h, 5, &[rx, ry, rot, x, y]);
+                        (large, sweep).hash(&mut h);
+                    }
+                    Seg::Close => put(&mut h, 6, &[]),
+                }
+            }
+        }
+        Geometry::Circle { cx, cy, r } => put(&mut h, 7, &[*cx, *cy, *r]),
+        Geometry::Rect { x, y, w, h: rh, rx } => put(&mut h, 8, &[*x, *y, *w, *rh, *rx]),
+        Geometry::Line { x1, y1, x2, y2 } => put(&mut h, 9, &[*x1, *y1, *x2, *y2]),
+        Geometry::Poly { points, closed } => {
+            put(&mut h, 10, &[]);
+            closed.hash(&mut h);
+            for &(x, y) in points {
+                put(&mut h, 11, &[x, y]);
+            }
+        }
+    }
+    h.finish()
+}
+
+/// The box `r` grown by `d` on every side.
+fn grown(r: Rect, d: f32) -> Rect {
+    Rect {
+        x: r.x - d,
+        y: r.y - d,
+        w: r.w + 2.0 * d,
+        h: r.h + 2.0 * d,
+    }
+}
+
+/// The smallest box holding `a` and `b`.
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+    let (x1, y1) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    Rect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+/// Whether node `n` may be drawn moved or scaled (a transform of its own, in a state or an
+/// animation, or one it starts from): where it lands is only known while it is painted.
+fn may_transform(n: &FNode) -> bool {
+    let moves = |t: Option<Transform>| t.is_some_and(|t| !t.is_identity());
+    let s = &n.style;
+    let state = |st: &Option<Box<StateStyle>>| st.as_ref().is_some_and(|st| moves(st.transform));
+    moves(s.transform)
+        || state(&s.hover)
+        || state(&s.active)
+        || state(&s.focus)
+        || state(&s.group_hover)
+        || s.transition_for(super::style::Prop::Transform).is_some()
+        || s.animation
+            .as_ref()
+            .is_some_and(|a| moves(a.from.transform) || a.to.as_ref().is_some_and(|t| moves(t.transform)))
+        || n.motion_from.as_ref().is_some_and(|m| moves(m.transform))
+}
+
+/// How far node `n`'s box shadows (its own or a state's) reach past its box.
+fn shadow_reach(n: &FNode) -> f32 {
+    let s = &n.style;
+    let reach = |list: &Option<Vec<Shadow>>| {
+        list.iter()
+            .flatten()
+            .map(|sh| sh.x.abs().max(sh.y.abs()) + sh.spread.max(0.0) + sh.blur.max(0.0))
+            .fold(0.0f32, f32::max)
+    };
+    let state = |st: &Option<Box<StateStyle>>| st.as_ref().map_or(0.0, |st| reach(&st.box_shadow));
+    reach(&s.box_shadow)
+        .max(state(&s.hover))
+        .max(state(&s.active))
+        .max(state(&s.focus))
+        .max(state(&s.group_hover))
+}
+
+/// Whether box `e` stays inside the rounded box `b` (radii `radius`) by `margin` or more.
+fn inside_rounded(e: Rect, b: Rect, radius: Radius, margin: f32) -> bool {
+    if e.x < b.x + margin || e.y < b.y + margin || e.x + e.w > b.x + b.w - margin || e.y + e.h > b.y + b.h - margin {
+        return false;
+    }
+    // Radii as `box_geometry` clamps them.
+    let limit = (b.w / 2.0).min(b.h / 2.0).max(0.0);
+    let [tl, tr, br, bl] = radius.0.map(|v| v.clamp(0.0, limit));
+    // Each corner: its radius and how far `e` keeps from that corner of `b` along x and y.
+    let corners = [
+        (tl, e.x - b.x, e.y - b.y),
+        (tr, b.x + b.w - (e.x + e.w), e.y - b.y),
+        (br, b.x + b.w - (e.x + e.w), b.y + b.h - (e.y + e.h)),
+        (bl, e.x - b.x, b.y + b.h - (e.y + e.h)),
+    ];
+    corners.iter().all(|&(r, dx, dy)| {
+        // Clear of the corner's square, or inside its arc by the margin.
+        dx >= r || dy >= r || ((r - dx).powi(2) + (r - dy).powi(2)).sqrt() <= r - margin
+    })
 }
 
 fn rect_f(r: Rect) -> D2D_RECT_F {
@@ -111,13 +255,68 @@ impl<'a> Painter<'a> {
     /// Paints the frame (the caller has called BeginDraw and cleared).
     pub fn paint(&mut self, frame: &Frame, paint_of: PaintOf) -> Result<()> {
         self.bitmaps.used.clear();
+        self.bitmaps.shapes_used.clear();
+        self.bitmaps.gradients_used.clear();
         if !frame.nodes.is_empty() {
             let base = Matrix3x2::identity();
             self.node(frame, 0, &base, paint_of)?;
         }
-        let used = std::mem::take(&mut self.bitmaps.used);
-        self.bitmaps.bitmaps.retain(|id, _| used.contains(id));
+        let c = &mut *self.bitmaps;
+        let used = std::mem::take(&mut c.used);
+        c.bitmaps.retain(|id, _| used.contains(id));
+        c.shapes.retain(|k, _| c.shapes_used.contains(k));
+        c.gradients.retain(|k, _| c.gradients_used.contains(k));
+        if c.strokes.len() > 64 {
+            c.strokes.clear();
+        }
         Ok(())
+    }
+
+    /// Whether the descendants of node `i` all draw inside the rounded box `inner` (radii
+    /// `radius`), at least a pixel from its edge: a rounded clip there then cuts nothing.
+    fn content_inside(&self, frame: &Frame, i: usize, inner: Rect, radius: Radius) -> bool {
+        let mut stack: Vec<usize> = frame.nodes[i].children.clone();
+        while let Some(k) = stack.pop() {
+            let n = &frame.nodes[k];
+            if n.style.hidden == Some(true) {
+                continue;
+            }
+            if may_transform(n) {
+                return false;
+            }
+            let mut e = grown(n.rect, shadow_reach(n));
+            match &n.content {
+                Content::Text(t) => {
+                    let Some(ts) = &n.text else { continue };
+                    let c = n.content_rect();
+                    match text::ink(t, ts, c.w.max(1.0)) {
+                        Some(ink) => {
+                            e = union(
+                                e,
+                                Rect {
+                                    x: c.x + ink.x,
+                                    y: c.y + ink.y,
+                                    w: ink.w,
+                                    h: ink.h,
+                                },
+                            )
+                        }
+                        None => return false,
+                    }
+                }
+                // Strokes reach past the view box, shapes may lie outside it: a quarter more.
+                Content::Svg(_) => e = grown(e, e.w.max(e.h) * 0.25 + 2.0),
+                _ => {}
+            }
+            if !inside_rounded(e, inner, radius, 1.0) {
+                return false;
+            }
+            // A box that clips keeps its children inside it.
+            if n.style.clip != Some(true) && n.tag != super::node::Tag::Scroll {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        true
     }
 
     fn set_color(&self, c: Color) {
@@ -192,18 +391,23 @@ impl<'a> Painter<'a> {
             Content::Svg(svg) => self.svg(n.content_rect(), svg, &matrix)?,
             Content::None => {}
         }
-        // Children, clipped to the padding box when the box clips.
+        // Children, clipped to the padding box when the box clips. A rounded clip needs a layer,
+        // which costs much more than all the rest of a tile: a plain rectangle does where the
+        // children keep clear of the rounded corners (they cannot reach them to be cut).
         let clip = n.style.clip == Some(true) && !n.children.is_empty();
+        let inner = r.inset(bw);
+        let rounded_clip = clip
+            && !radius.is_zero()
+            && (LAYER_CLIPS.with(|c| c.get()) || !self.content_inside(frame, i, inner, inset_radius(radius, bw)));
         if clip {
-            let inner = r.inset(bw);
-            if radius.is_zero() {
+            if rounded_clip {
+                let shape = self.box_geometry(inner, inset_radius(radius, bw))?;
+                self.push_layer(inner, Some(shape), 1.0)?;
+            } else {
                 unsafe {
                     self.rt
                         .PushAxisAlignedClip(&rect_f(inner), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
                 };
-            } else {
-                let shape = self.box_geometry(inner, inset_radius(radius, bw))?;
-                self.push_layer(inner, Some(shape), 1.0)?;
             }
         }
         for &child in &n.children {
@@ -212,10 +416,10 @@ impl<'a> Painter<'a> {
         unsafe {
             self.rt.SetTransform(&matrix);
             if clip {
-                if radius.is_zero() {
-                    self.rt.PopAxisAlignedClip();
-                } else {
+                if rounded_clip {
                     self.rt.PopLayer();
+                } else {
+                    self.rt.PopAxisAlignedClip();
                 }
             }
             if group {
@@ -517,7 +721,7 @@ impl<'a> Painter<'a> {
         let m = mul(&scale_translate(k, k, ox, oy), outer);
         unsafe { self.rt.SetTransform(&m) };
         for shape in &svg.shapes {
-            let geometry = self.shape_geometry(&shape.geometry)?;
+            let geometry = self.cached_geometry(&shape.geometry)?;
             let p = &shape.paint;
             if let Some((from, to, [x1, y1, x2, y2])) = p.gradient {
                 let brush = self.linear(from, to, x1, y1, x2, y2)?;
@@ -545,11 +749,7 @@ impl<'a> Painter<'a> {
 
     /// A CSS linear gradient over the box: the gradient line through the centre at the CSS angle,
     /// as long as the box's extent along it.
-    fn fill_gradient(&self, r: Rect, radius: Radius, g: &super::style::Gradient) -> Result<()> {
-        use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
-        use windows::Win32::Graphics::Direct2D::{
-            D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-        };
+    fn fill_gradient(&mut self, r: Rect, radius: Radius, g: &super::style::Gradient) -> Result<()> {
         let a = g.angle.to_radians();
         let (dx, dy) = (a.sin(), -a.cos());
         let len = (r.w * dx).abs() + (r.h * dy).abs();
@@ -562,15 +762,12 @@ impl<'a> Painter<'a> {
                 color: c.d2d(),
             })
             .collect();
+        let brush = self.gradient_brush(
+            &stops,
+            pt(cx - dx * len / 2.0, cy - dy * len / 2.0),
+            pt(cx + dx * len / 2.0, cy + dy * len / 2.0),
+        )?;
         unsafe {
-            let collection = self
-                .rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: pt(cx - dx * len / 2.0, cy - dy * len / 2.0),
-                endPoint: pt(cx + dx * len / 2.0, cy + dy * len / 2.0),
-            };
-            let brush = self.rt.CreateLinearGradientBrush(&props, None, &collection)?;
             let shape = self.box_geometry(r, radius)?;
             self.rt.FillGeometry(&shape, &brush, None);
         }
@@ -579,41 +776,77 @@ impl<'a> Painter<'a> {
 
     /// A two-stop linear gradient brush between two points (current transform space).
     fn linear(
-        &self,
+        &mut self,
         from: Color,
         to: Color,
         x1: f32,
         y1: f32,
         x2: f32,
         y2: f32,
-    ) -> Result<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
-        use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+    ) -> Result<ID2D1LinearGradientBrush> {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: from.d2d(),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: to.d2d(),
+            },
+        ];
+        self.gradient_brush(&stops, pt(x1, y1), pt(x2, y2))
+    }
+
+    /// A linear gradient brush through `stops` from `start` to `end`, made once while it is drawn.
+    fn gradient_brush(
+        &mut self,
+        stops: &[D2D1_GRADIENT_STOP],
+        start: D2D_POINT_2F,
+        end: D2D_POINT_2F,
+    ) -> Result<ID2D1LinearGradientBrush> {
         use windows::Win32::Graphics::Direct2D::{
             D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
         };
-        unsafe {
-            let stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: from.d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: to.d2d(),
-                },
-            ];
+        let mut key: Vec<u32> = Vec::with_capacity(stops.len() * 5 + 4);
+        for s in stops {
+            key.extend([s.position, s.color.r, s.color.g, s.color.b, s.color.a].map(f32::to_bits));
+        }
+        key.extend([start.x, start.y, end.x, end.y].map(f32::to_bits));
+        if let Some(b) = self.bitmaps.gradients.get(&key) {
+            let b = b.clone();
+            self.bitmaps.gradients_used.insert(key);
+            return Ok(b);
+        }
+        let brush = unsafe {
             let collection = self
                 .rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                .CreateGradientStopCollection(stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: pt(x1, y1),
-                endPoint: pt(x2, y2),
+                startPoint: start,
+                endPoint: end,
             };
-            self.rt.CreateLinearGradientBrush(&props, None, &collection)
-        }
+            self.rt.CreateLinearGradientBrush(&props, None, &collection)?
+        };
+        self.bitmaps.gradients_used.insert(key.clone());
+        self.bitmaps.gradients.insert(key, brush.clone());
+        Ok(brush)
     }
 
-    fn stroke_style(&self, p: &Paint) -> Result<Option<ID2D1StrokeStyle>> {
+    /// An SVG shape's geometry, made once while it is drawn.
+    fn cached_geometry(&mut self, g: &Geometry) -> Result<ID2D1Geometry> {
+        let key = geometry_key(g);
+        self.bitmaps.shapes_used.insert(key);
+        if let Some((known, geometry)) = self.bitmaps.shapes.get(&key)
+            && known == g
+        {
+            return Ok(geometry.clone());
+        }
+        let geometry = self.shape_geometry(g)?;
+        self.bitmaps.shapes.insert(key, (g.clone(), geometry.clone()));
+        Ok(geometry)
+    }
+
+    fn stroke_style(&mut self, p: &Paint) -> Result<Option<ID2D1StrokeStyle>> {
         if p.cap == LineCap::Butt && p.join == LineJoin::Miter && p.dash.is_empty() {
             return Ok(None);
         }
@@ -641,10 +874,19 @@ impl<'a> Painter<'a> {
         };
         // Direct2D dashes are in stroke widths, SVG's in user units.
         let dashes: Vec<f32> = p.dash.iter().map(|d| d / p.stroke_width.max(0.001)).collect();
+        let key = (
+            p.cap as u8,
+            p.join as u8,
+            dashes.iter().map(|d| d.to_bits()).collect::<Vec<u32>>(),
+        );
+        if let Some(style) = self.bitmaps.strokes.get(&key) {
+            return Ok(Some(style.clone()));
+        }
         let style = unsafe {
             self.factory
                 .CreateStrokeStyle(&props, (!dashes.is_empty()).then_some(dashes.as_slice()))?
         };
+        self.bitmaps.strokes.insert(key, style.clone());
         Ok(Some(style))
     }
 
