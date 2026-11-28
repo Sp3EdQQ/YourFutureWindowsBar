@@ -63,7 +63,7 @@ use windows::core::{HSTRING, Interface, PCWSTR, Result, w};
 use super::anim::{Motion, Value, keyframes};
 use super::color::Color;
 use super::d2d::d2d;
-use super::layout::{FNode, Frame, Rect, apply_scroll, build_with, hit};
+use super::layout::{FNode, Frame, LayoutCache, Rect, apply_scroll, build_kept, hit};
 use super::node::{DragMove, DropEvent, El, FileDrop, Handlers, Key, Point, PointerEvent, Tag};
 use super::render::{BitmapCache, Painter};
 use super::style::{Cursor, Length, Prop, StateStyle, Style, Transform};
@@ -171,6 +171,8 @@ struct WinState {
     size: (u32, u32),
     view: Rc<dyn Fn() -> El>,
     frame: Option<Frame>,
+    /// The layout tree kept between frames.
+    layout: LayoutCache,
     gfx: Option<Gfx>,
     bitmaps: BitmapCache,
     motion: Motion,
@@ -877,6 +879,7 @@ pub fn open(options: WindowOptions, view: impl Fn() -> El + 'static) -> Result<W
         options: options.clone(),
         view: Rc::new(view),
         frame: None,
+        layout: LayoutCache::default(),
         gfx: None,
         bitmaps: BitmapCache::default(),
         motion: Motion::default(),
@@ -1279,7 +1282,7 @@ fn render_frame(hwnd: HWND, pace: Pace) -> bool {
         let (lw, lh) = (s.size.0 as f32 / s.scale, s.size.1 as f32 / s.scale);
         s.motion.begin();
         let motion = &mut s.motion;
-        let mut frame = build_with(root, lw, lh, &mut |n| layout_motion(n, motion, now));
+        let mut frame = build_kept(root, lw, lh, &mut |n| layout_motion(n, motion, now), &mut s.layout);
         // Scroll boxes: content moved by their offsets, and their scrollbars.
         let scrolled = apply_scroll(&mut frame, &s.scroll);
         s.scroll.clear();

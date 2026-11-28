@@ -198,31 +198,57 @@ fn sizes_changed(frame: &Frame, sizes: &mut HashMap<u64, (f32, f32)>) {
 
 fn run(view: &dyn Fn() -> El, frames: usize, w: f32, h: f32, dpi: f32) -> windows::core::Result<()> {
     use crate::ui::color::Color;
-    use crate::ui::layout::{apply_scroll, build};
+    use crate::ui::layout::{apply_scroll, build_kept};
     use crate::ui::render::{BitmapCache, Painter, plain};
     let scale = dpi / 96.0;
     let (pw, ph) = ((w * scale) as u32, (h * scale) as u32);
     let target = gpu_target(pw, ph, dpi)?;
     let mut bitmaps = BitmapCache::default();
     let mut sizes = HashMap::new();
+    // As a window keeps it between frames.
+    let mut kept = crate::ui::layout::LayoutCache::default();
     let fill = Color::parse("#3a6ea5").unwrap_or(Color::BLACK);
     let (mut v, mut l, mut p, mut all) = (Phase::default(), Phase::default(), Phase::default(), Phase::default());
     let (mut rerenders, mut counted) = (0u64, 0usize);
     let mut nodes = 0;
+    // `WINDOWSBAR_RS_BENCH_CHECK=1`: every frame also laid out from scratch, which the kept
+    // layout must match box for box; the pointer also leaves the row and edit mode comes and
+    // goes, so elements appear and go. Timings then mean little.
+    let check = std::env::var_os("WINDOWSBAR_RS_BENCH_CHECK").is_some();
+    let (mut checked, mut mismatched) = (0usize, 0usize);
     // The sweep: back and forth over ten slots' worth of the row, a little each frame.
     let span = 10.0 * 52.0;
     for i in 0..frames {
         let t = (i as f32 * 3.0) % (2.0 * span);
         let u = if t < span { t } else { 2.0 * span - t };
-        bench_pointer(RowId::Dock, Some(u));
+        let out = check && i % 40 >= 30;
+        bench_pointer(RowId::Dock, (!out).then_some(u));
+        if check {
+            crate::dock::set_dock_ui(|d| d.editing = i % 100 >= 70);
+        }
         let t0 = Instant::now();
         let Some(root) = crate::ui::window::run_view(view) else {
             continue;
         };
         let t1 = Instant::now();
-        let mut frame = build(root, w, h);
+        let fresh = check.then(|| root.clone());
+        let mut frame = build_kept(root, w, h, &mut |_| {}, &mut kept);
         apply_scroll(&mut frame, &HashMap::new());
         let t2 = Instant::now();
+        if let Some(fresh) = fresh {
+            let mut other = crate::ui::layout::build(fresh, w, h);
+            apply_scroll(&mut other, &HashMap::new());
+            checked += 1;
+            let same = frame.nodes.len() == other.nodes.len()
+                && frame
+                    .nodes
+                    .iter()
+                    .zip(&other.nodes)
+                    .all(|(a, b)| a.rect == b.rect && a.ident == b.ident);
+            if !same {
+                mismatched += 1;
+            }
+        }
         unsafe {
             target.dc.BeginDraw();
             target.dc.Clear(Some(&fill.d2d()));
@@ -257,6 +283,10 @@ fn run(view: &dyn Fn() -> El, frames: usize, w: f32, h: f32, dpi: f32) -> window
         "  re-renders asked by onSize: {rerenders} over {counted} frames ({:.2} a frame)",
         rerenders as f64 / counted.max(1) as f64
     );
+    if check {
+        crate::dock::set_dock_ui(|d| d.editing = false);
+        println!("  kept layout vs from scratch: {mismatched} of {checked} frames differ");
+    }
     if let Some(dir) = std::env::var_os("WINDOWSBAR_RS_BENCH_PNG") {
         pictures(view, std::path::Path::new(&dir), w, h, dpi, &mut sizes, &target)?;
     }
