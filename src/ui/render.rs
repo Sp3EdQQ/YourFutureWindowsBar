@@ -274,14 +274,16 @@ impl<'a> Painter<'a> {
 
     /// Whether the descendants of node `i` all draw inside the rounded box `inner` (radii
     /// `radius`), at least a pixel from its edge: a rounded clip there then cuts nothing.
-    fn content_inside(&self, frame: &Frame, i: usize, inner: Rect, radius: Radius) -> bool {
+    fn content_inside(&self, frame: &Frame, i: usize, inner: Rect, radius: Radius, paint_of: PaintOf) -> bool {
         let mut stack: Vec<usize> = frame.nodes[i].children.clone();
         while let Some(k) = stack.pop() {
             let n = &frame.nodes[k];
             if n.style.hidden == Some(true) {
                 continue;
             }
-            if may_transform(n) {
+            // A transform it may have, or has now (a transition still easing after its style
+            // dropped it).
+            if may_transform(n) || paint_of(k, n).transform.is_some_and(|t| !t.is_identity()) {
                 return false;
             }
             let mut e = grown(n.rect, shadow_reach(n));
@@ -398,7 +400,8 @@ impl<'a> Painter<'a> {
         let inner = r.inset(bw);
         let rounded_clip = clip
             && !radius.is_zero()
-            && (LAYER_CLIPS.with(|c| c.get()) || !self.content_inside(frame, i, inner, inset_radius(radius, bw)));
+            && (LAYER_CLIPS.with(|c| c.get())
+                || !self.content_inside(frame, i, inner, inset_radius(radius, bw), paint_of));
         if clip {
             if rounded_clip {
                 let shape = self.box_geometry(inner, inset_radius(radius, bw))?;

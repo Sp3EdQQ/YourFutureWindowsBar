@@ -2636,6 +2636,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         elog!("[window] resize: {error}");
                         s.gfx = None;
                         s.waiting = None;
+                        s.bitmaps.clear();
                     }
                 }
             }
@@ -2646,10 +2647,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let dpi = (wp.0 & 0xffff) as f32;
             state.borrow_mut().scale = dpi / 96.0;
             {
-                // New graphics at the new DPI; a wait on the old swap chain is over.
+                // New graphics at the new DPI: a wait on the old swap chain is over, and what
+                // the painter kept belongs to the old device.
                 let mut s = state.borrow_mut();
                 s.gfx = None;
                 s.waiting = None;
+                s.bitmaps.clear();
             }
             let r = unsafe { &*(lp.0 as *const RECT) };
             unsafe {

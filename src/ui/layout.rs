@@ -431,11 +431,14 @@ pub fn build_kept(
     // (siblings with the same key).
     let mut keys: Vec<u64> = Vec::with_capacity(nodes.len());
     let mut taken: HashSet<u64> = HashSet::with_capacity(nodes.len());
-    for (i, n) in nodes.iter().enumerate() {
+    for n in &nodes {
+        // The second, third... element with one identity: keyed by how many came before it.
         let mut key = n.ident;
+        let mut again = 0u32;
         while !taken.insert(key) {
+            again += 1;
             let mut h = DefaultHasher::new();
-            (key, i).hash(&mut h);
+            (n.ident, again).hash(&mut h);
             key = h.finish();
         }
         keys.push(key);
@@ -493,7 +496,10 @@ pub fn build_kept(
                 let id = if leaf {
                     tree.new_leaf_with_context(style.clone(), key)
                 } else {
-                    tree.new_with_children(style.clone(), &kids)
+                    // Children through set_children: one kept from another parent leaves it there
+                    // (new_with_children would leave it listed under both).
+                    tree.new_leaf(style.clone())
+                        .and_then(|id| tree.set_children(id, &kids).map(|_| id))
                 }
                 .expect("taffy node");
                 cache.kept.insert(
@@ -741,6 +747,41 @@ mod tests {
         assert_eq!(hit(&f, 10.0, 70.0), vec![0]);
         // The clipped child sticks out at x 90..100 but cannot be hit there.
         assert_eq!(keys(95.0, 65.0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn kept_layout_matches_a_fresh_one() {
+        // Two siblings with one key; a text moves from one to the other, changes and goes.
+        let tree = |under_second: bool, words: Option<&str>| {
+            let text = words.map(|w| label(w, 12.0, "#fff").key("t"));
+            let a = row().key("dup").s(|s| s.gap(4.0).padding(2.0));
+            let b = row().key("dup").s(|s| s.gap(4.0).padding(3.0));
+            let (a, b) = match (under_second, text) {
+                (false, Some(t)) => (a.child(t), b),
+                (true, Some(t)) => (a, b.child(t)),
+                (_, None) => (a, b),
+            };
+            row()
+                .s(|s| s.w(300).h(60))
+                .child(a)
+                .child(view().s(|s| s.w(10).h(10)))
+                .child(b)
+        };
+        let steps = [
+            (false, Some("one")),
+            (true, Some("one")),
+            (true, Some("three three three")),
+            (false, None),
+            (false, Some("x")),
+            (true, Some("x")),
+        ];
+        let mut cache = LayoutCache::default();
+        for (under_second, words) in steps {
+            let kept = build_kept(tree(under_second, words), 300.0, 60.0, &mut |_| {}, &mut cache);
+            let fresh = build(tree(under_second, words), 300.0, 60.0);
+            let rects = |f: &Frame| f.nodes.iter().map(|n| (n.ident, n.rect)).collect::<Vec<_>>();
+            assert_eq!(rects(&kept), rects(&fresh), "{under_second} {words:?}");
+        }
     }
 
     #[test]
