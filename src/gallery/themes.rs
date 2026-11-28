@@ -21,8 +21,12 @@ use crate::ui::{Align, Cursor, El, Justify, Sides, StateStyle, column, label, pc
 const CARD_W: f32 = 220.0;
 const PREVIEW_H: f32 = 84.0;
 
-/// The bar's glass as CSS, top to bottom, at `alpha`.
+/// The bar's glass as CSS, top to bottom, at `alpha`; flat in the theme's dock colour with the
+/// gradient off (`dock_gradient`), as `theme::dock_background` draws it.
 fn glass(p: &Palette, alpha: f32) -> String {
+    if !config::get(|c| c.dock_gradient) {
+        return css(p.dock.last().copied().unwrap_or_default().with_alpha(alpha));
+    }
     let n = p.dock.len().max(2) - 1;
     let stops: Vec<String> = p
         .dock

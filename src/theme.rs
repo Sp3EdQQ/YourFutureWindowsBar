@@ -208,10 +208,16 @@ pub fn dock_background(opacity: f64) -> String {
     let stops = palette.dock;
     let css = crate::theme_packs::css;
     match config::get(|c| c.dock_material) {
+        // Flat glass (the default, or a theme with one dock colour): the theme's dock colour, the
+        // one `Solid` uses, at the gradient's mean alpha.
+        Material::Glass if !config::get(|c| c.dock_gradient) || stops.len() < 2 => {
+            let dock = stops.last().copied().unwrap_or_default();
+            css(dock.with_alpha((top + bottom) / 2.0 * a))
+        }
         // opentaskbar's glass: the theme's colours from 63% at the top to 69% at the bottom
         // (the default theme's #2B313E over #1B2029).
         Material::Glass => {
-            let n = stops.len().max(2) - 1;
+            let n = stops.len() - 1;
             let parts: Vec<String> = stops
                 .iter()
                 .enumerate()
@@ -224,11 +230,7 @@ pub fn dock_background(opacity: f64) -> String {
                     )
                 })
                 .collect();
-            if parts.len() == 1 {
-                css(stops[0].with_alpha((top + bottom) / 2.0 * a))
-            } else {
-                format!("linear-gradient(to bottom, {})", parts.join(", "))
-            }
+            format!("linear-gradient(to bottom, {})", parts.join(", "))
         }
         Material::Solid => css(stops.last().copied().unwrap_or_default().with_alpha(a)),
         Material::None => "rgba(0,0,0,0)".to_string(),
@@ -257,9 +259,10 @@ pub fn dock_rim() -> Option<String> {
     }
 }
 
-/// The glass sheen: light along the top edge, gone by the middle of the bar.
+/// The glass sheen: light along the top edge, gone by the middle of the bar. Only with the
+/// gradient on (`dock_gradient`): flat glass has none.
 pub fn dock_sheen() -> Option<String> {
-    if config::get(|c| c.dock_material) != Material::Glass {
+    if !config::get(|c| c.dock_material == Material::Glass && c.dock_gradient) {
         return None;
     }
     let stops = crate::theme_packs::active().sheen;
@@ -434,7 +437,24 @@ mod tests {
         assert_eq!(dock_background(1.0), "rgba(27,32,41,1.000)");
         assert_eq!(dock_background(0.5), "rgba(27,32,41,0.500)");
         assert_eq!(dock_background(0.1), "rgba(27,32,41,0.200)");
-        config::update(|c| c.dock_material = Material::Glass);
+        config::update(|c| {
+            c.dock_material = Material::Glass;
+            c.dock_gradient = true;
+        });
         assert!(dock_background(1.0).starts_with("linear-gradient(to bottom, rgba(43,49,62,0.630) 0%"));
+        assert!(dock_sheen().is_some());
+    }
+
+    #[test]
+    fn flat_glass_without_gradient() {
+        config::update(|c| {
+            c.dock_material = Material::Glass;
+            c.dock_gradient = false;
+        });
+        // The theme's dock colour (#1B2029, as `Solid`) at the mean of 63% and 69%, and no sheen.
+        assert_eq!(dock_background(1.0), "rgba(27,32,41,0.660)");
+        assert_eq!(dock_background(0.5), "rgba(27,32,41,0.330)");
+        assert!(dock_sheen().is_none());
+        assert!(dock_rim().is_some());
     }
 }

@@ -295,6 +295,9 @@ pub struct DockConfig {
     pub join_widgets: bool,
     /// The bar's material (its opacity is `opacity`).
     pub dock_material: Material,
+    /// Glass bar only: its colour runs from lighter at the top to the theme's dock colour at the
+    /// bottom, with a sheen along the top edge. Off: one flat colour, no sheen.
+    pub dock_gradient: bool,
     /// The widgets' own tiles: none (on the bar, thin lines between them), glass, or solid cards.
     pub widget_material: Material,
     /// Menus, previews, tips and flyouts: glass or solid.
@@ -383,6 +386,7 @@ pub fn default_config() -> DockConfig {
         join_widgets: false,
         // Transparent: the icons and widgets stand on the screen without a bar behind them.
         dock_material: Material::None,
+        dock_gradient: false,
         widget_material: Material::None,
         menu_material: Material::Glass,
         ui_font: UiFont::Inter,
@@ -617,7 +621,14 @@ mod tests {
         assert_eq!(value["hoverEffect"], "zoom");
         assert_eq!(value["widgets"][0]["type"], "start");
         assert_eq!(value["dockMaterial"], "none");
+        assert_eq!(value["dockGradient"], false);
         assert_eq!(from_value(value), default_config());
+    }
+
+    #[test]
+    fn dock_gradient_defaults_to_off() {
+        assert!(!from_value(json!({ "dockMaterial": "glass" })).dock_gradient);
+        assert!(from_value(json!({ "dockMaterial": "glass", "dockGradient": true })).dock_gradient);
     }
 
     #[test]
