@@ -752,6 +752,15 @@ pub fn settings_page() -> El {
                 ),
             ),
             setting(
+                "Gradient na pasku",
+                Some(
+                    "Szkło przechodzi od jaśniejszego koloru u góry do ciemniejszego, z połyskiem \
+                     przy górnej krawędzi. Wyłączony: jednolity kolor.",
+                ),
+                c.dock_material == Material::Glass,
+                toggle(c.dock_gradient, |v| set(|c| c.dock_gradient = v)),
+            ),
+            setting(
                 "Tło widżetów",
                 Some("Bez tła: widżety leżą wprost na pasku, rozdzielone cienkimi liniami."),
                 true,
