@@ -739,7 +739,7 @@ pub fn settings_page() -> El {
             ),
             setting(
                 "Materiał paska",
-                Some("Szkło: półprzezroczyste tło z jasną krawędzią i połyskiem u góry."),
+                Some("Szkło: półprzezroczyste tło z jasną krawędzią."),
                 true,
                 choice(
                     &c.dock_material,
