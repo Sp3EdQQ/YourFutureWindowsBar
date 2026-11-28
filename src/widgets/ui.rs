@@ -522,10 +522,45 @@ impl Lines {
     }
 }
 
+/// What a sparkline shows: its values, size and colour (as bits).
+#[derive(PartialEq)]
+struct SparkKey {
+    values: Vec<u64>,
+    size: [u32; 2],
+    color: Option<[u32; 4]>,
+}
+
+thread_local! {
+    /// The sparklines drawn lately: a chart's shapes are built (its path written out and parsed
+    /// again) once, not on every frame of the window it is in.
+    static SPARKLINES: std::cell::RefCell<Vec<(SparkKey, Rc<Svg>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn sparkline_svg(values: &[f64], width: f32, height: f32, color: &str) -> El {
     if values.len() < 2 {
         return view().s(|s| s.w(width).h(height));
     }
+    let key = SparkKey {
+        values: values.iter().map(|v| v.to_bits()).collect(),
+        size: [width.to_bits(), height.to_bits()],
+        color: crate::ui::color::Color::parse(color).map(|c| [c.r, c.g, c.b, c.a].map(f32::to_bits)),
+    };
+    let known = SPARKLINES.with(|c| c.borrow().iter().find(|(k, _)| *k == key).map(|(_, s)| s.clone()));
+    let shape = known.unwrap_or_else(|| {
+        let shape = Rc::new(sparkline_shapes(values, width, height, color));
+        SPARKLINES.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.len() >= 16 {
+                c.remove(0);
+            }
+            c.push((key, shape.clone()));
+        });
+        shape
+    });
+    crate::ui::svg_shared(shape, width, height)
+}
+
+fn sparkline_shapes(values: &[f64], width: f32, height: f32, color: &str) -> Svg {
     let min = values.iter().copied().fold(f64::INFINITY, f64::min);
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span = if max - min == 0.0 { 1.0 } else { max - min };
@@ -556,7 +591,7 @@ fn sparkline_svg(values: &[f64], width: f32, height: f32, color: &str) -> El {
             .join(" L "),
         last.0
     );
-    let shape = Svg::with_box([0.0, 0.0, width, height])
+    Svg::with_box([0.0, 0.0, width, height])
         .shape(s::path(&area).fill(color).fill_opacity(0.14).stroke("none"))
         .shape(
             s::polyline(&line)
@@ -566,8 +601,7 @@ fn sparkline_svg(values: &[f64], width: f32, height: f32, color: &str) -> El {
                 .join(LineJoin::Round)
                 .cap(LineCap::Round),
         )
-        .shape(s::circle(last.0 as f32, last.1 as f32, 2.6).fill(color).stroke("none"));
-    svg(shape, width, height)
+        .shape(s::circle(last.0 as f32, last.1 as f32, 2.6).fill(color).stroke("none"))
 }
 
 /// A line chart scaled into width × height with a dot on the latest value.

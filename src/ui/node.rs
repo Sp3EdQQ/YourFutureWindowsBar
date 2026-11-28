@@ -512,8 +512,13 @@ pub fn image(pixels: Rc<Pixels>, width: impl Num, height: impl Num, fit: Fit) ->
 
 /// `<Svg width height viewBox>` with its shapes.
 pub fn svg(svg: Svg, width: impl Num, height: impl Num) -> El {
+    svg_shared(Rc::new(svg), width, height)
+}
+
+/// `svg`, with shapes kept elsewhere (a drawing built once and shown on many frames).
+pub fn svg_shared(svg: Rc<Svg>, width: impl Num, height: impl Num) -> El {
     let mut el = El::new(Tag::Svg, Style::new().w(width.f()).h(height.f()));
-    el.content = Content::Svg(Rc::new(svg));
+    el.content = Content::Svg(svg);
     el
 }
 
