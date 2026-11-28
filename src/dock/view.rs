@@ -205,11 +205,12 @@ fn widget_slot(instance: &WidgetInstance, editing: bool) -> El {
     let id = instance.id.clone();
     let w2 = widget.clone();
     let dragged = widget_drag().source == instance.id;
+    let grouped = config::get(|c| in_dock_group(&instance.id, &c.widgets));
     // On a side edge a minimal widget shows in full beside the dock while the pointer rests on it.
     // Not where the widget opens its own flyout on hover (now playing).
     let peeks = dock_vertical()
         && !editing
-        && !config::get(|c| in_dock_group(&instance.id, &c.widgets))
+        && !grouped
         && !widget.def.side_form_full
         && instance.config.get("hoverFlyout") != Some(&serde_json::Value::Bool(true));
     let slot = pressable().key(instance.id.clone());
@@ -225,12 +226,19 @@ fn widget_slot(instance: &WidgetInstance, editing: bool) -> El {
     } else {
         slot
     };
+    let slot = slot.on_context_menu(move |_| {
+        crate::menu::hide_peek();
+        open_widget_menu(&w2)
+    });
+    // The room for the group's app icons counts the widgets outside it (see `bar_view`). The
+    // group's own slots change width on every frame of the magnification, and each width noted
+    // rendered every window again: they are not noted.
+    let slot = if grouped {
+        slot
+    } else {
+        slot.on_size(move |w, h| note_slot_width(&id, if dock_vertical() { h } else { w }))
+    };
     let mut slot = slot
-        .on_context_menu(move |_| {
-            crate::menu::hide_peek();
-            open_widget_menu(&w2)
-        })
-        .on_size(move |w, h| note_slot_width(&id, if dock_vertical() { h } else { w }))
         .s(|s| {
             // The widget's own buttons show the hand; the rest of it is only draggable.
             s.relative()

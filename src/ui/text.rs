@@ -127,6 +127,18 @@ thread_local! {
     static COLLECTION: RefCell<Option<IDWriteFontCollection>> = const { RefCell::new(None) };
     /// The family `system-ui` (the theme font) stands for: see `set_ui_font`.
     static UI_FONT: RefCell<String> = RefCell::new("Segoe UI".to_string());
+    /// Bumped when texts measure differently from now on (another UI font, fonts dropped).
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Changes whenever the same text in the same style may measure differently than before: what
+/// a layout kept between frames compares (`layout::LayoutCache`).
+pub fn generation() -> u64 {
+    GENERATION.with(|g| g.get())
+}
+
+fn new_generation() {
+    GENERATION.with(|g| g.set(g.get() + 1));
 }
 
 /// Fonts the dock carries: Inter (SIL Open Font License 1.1, `assets/fonts/LICENSE.txt`), the
@@ -149,6 +161,7 @@ pub fn set_ui_font(family: &str) {
     if changed {
         FAMILIES.with(|f| f.borrow_mut().clear());
         LAYOUTS.with(|l| l.borrow_mut().clear());
+        new_generation();
     }
 }
 
@@ -292,6 +305,7 @@ pub fn release() {
     FORMATS.with(|f| f.borrow_mut().clear());
     LAYOUTS.with(|l| l.borrow_mut().clear());
     COLLECTION.with(|c| c.borrow_mut().take());
+    new_generation();
 }
 
 /// `text-transform` applied to the content.
@@ -425,6 +439,33 @@ pub fn measure(text: &str, style: &TextStyle, max_width: f32) -> (f32, f32) {
     let lines = m.lineCount.max(1) as f32;
     // Trailing spaces don't widen a box in CSS; a sub-pixel overhang must not wrap the last word.
     (m.width.ceil(), lines * style.size * style.line_height)
+}
+
+/// Where the glyphs of `text` laid out `max_width` wide may reach, from the layout's origin: its
+/// box (`max_width` across, its line boxes down) widened by the glyphs' overhang (italics,
+/// accents, a line longer than the box) and a quarter of the size under the last line, for
+/// descenders below a tight line box. None if DirectWrite cannot tell.
+pub fn ink(text: &str, style: &TextStyle, max_width: f32) -> Option<super::layout::Rect> {
+    let layout = layout(text, style, max_width).ok()?;
+    let mut m = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut m) }.ok()?;
+    // Overhangs past the layout box's left, top and right edges (its height is unbounded, so
+    // its bottom overhang tells nothing).
+    let o = unsafe { layout.GetOverhangMetrics() }.ok()?;
+    let lines = m.lineCount.max(1) as f32;
+    let x0 = (-o.left).min(0.0);
+    let y0 = (-o.top).min(0.0);
+    let x1 = max_width + o.right.max(0.0);
+    let y1 = lines * style.size * style.line_height + style.size * 0.25;
+    [x0, y0, x1, y1]
+        .iter()
+        .all(|v| v.is_finite())
+        .then_some(super::layout::Rect {
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+        })
 }
 
 /// How far `text` advances on one line, trailing spaces included (a caret after it).

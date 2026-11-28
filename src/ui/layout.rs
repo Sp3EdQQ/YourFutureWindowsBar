@@ -4,6 +4,7 @@
 //! lets a box shrink below its content, images and SVGs never shrink below their size.
 //! Font settings, colour, cursor and pointer-events inherit down the tree, as CSS does.
 
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use taffy::prelude::*;
@@ -371,6 +372,49 @@ pub fn build(root: El, width: f32, height: f32) -> Frame {
 /// `build`, with `hook` run on every element before layout (the window puts transitioning
 /// layout values, e.g. an animated width, in its style there).
 pub fn build_with(root: El, width: f32, height: f32, hook: &mut dyn FnMut(&mut FNode)) -> Frame {
+    build_kept(root, width, height, hook, &mut LayoutCache::default())
+}
+
+/// Taffy's tree, kept from one frame of a window to the next. An element found again (by its
+/// identity) keeps its node, and with it the sizes Taffy worked out for it: a frame lays out
+/// only the elements that changed and the boxes around them. Over the magnifying dock that is
+/// the row of icons, not every widget in the bar.
+pub struct LayoutCache {
+    tree: TaffyTree<u64>,
+    kept: HashMap<u64, Kept>,
+    /// Frames laid out: an element not seen in the last one is gone.
+    frame: u64,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        LayoutCache {
+            tree: TaffyTree::new(),
+            kept: HashMap::new(),
+            frame: 0,
+        }
+    }
+}
+
+/// What an element's node was made from, to tell whether it changed.
+struct Kept {
+    id: NodeId,
+    style: taffy::Style,
+    children: Vec<NodeId>,
+    /// A text element's content, settings and the text engine's generation: what its size
+    /// depends on (None for other elements).
+    text: Option<(String, Option<TextStyle>, u64)>,
+    frame: u64,
+}
+
+/// `build_with`, laid out in `cache`'s tree.
+pub fn build_kept(
+    root: El,
+    width: f32,
+    height: f32,
+    hook: &mut dyn FnMut(&mut FNode),
+    cache: &mut LayoutCache,
+) -> Frame {
     let base = Inherit {
         text: TextStyle::default(),
         fg: Color::WHITE,
@@ -383,22 +427,102 @@ pub fn build_with(root: El, width: f32, height: f32, hook: &mut dyn FnMut(&mut F
         hook(n);
     }
 
-    let mut tree: TaffyTree<usize> = TaffyTree::with_capacity(nodes.len());
+    // Each element's key in the kept tree: its identity, made unique where two share one
+    // (siblings with the same key).
+    let mut keys: Vec<u64> = Vec::with_capacity(nodes.len());
+    let mut taken: HashSet<u64> = HashSet::with_capacity(nodes.len());
+    for n in &nodes {
+        // The second, third... element with one identity: keyed by how many came before it.
+        let mut key = n.ident;
+        let mut again = 0u32;
+        while !taken.insert(key) {
+            again += 1;
+            let mut h = DefaultHasher::new();
+            (n.ident, again).hash(&mut h);
+            key = h.finish();
+        }
+        keys.push(key);
+    }
+    cache.frame += 1;
+    let frame = cache.frame;
+    let generation = text::generation();
+    let tree = &mut cache.tree;
     let mut ids = vec![NodeId::from(0u64); nodes.len()];
-    // Children before parents: build bottom-up in reverse pre-order.
+    // Text elements by key, for the measure function.
+    let mut texts: HashMap<u64, usize> = HashMap::new();
+    // Children before parents: bottom-up in reverse pre-order.
     for i in (0..nodes.len()).rev() {
+        let key = keys[i];
         let style = taffy_style(&nodes[i]);
-        let id = if nodes[i].tag == Tag::Text {
-            tree.new_leaf_with_context(style, i)
+        let leaf = nodes[i].tag == Tag::Text;
+        let kids: Vec<NodeId> = if leaf {
+            Vec::new()
         } else {
             // Document order for layout (paint order may differ by z-index).
             let mut kids: Vec<usize> = nodes[i].children.clone();
             kids.sort_unstable();
-            let kid_ids: Vec<NodeId> = kids.iter().map(|&k| ids[k]).collect();
-            tree.new_with_children(style, &kid_ids)
+            kids.iter().map(|&k| ids[k]).collect()
         };
-        ids[i] = id.expect("taffy node");
+        let text = leaf.then(|| {
+            texts.insert(key, i);
+            (
+                nodes[i].content_text().unwrap_or_default().to_string(),
+                nodes[i].text.clone(),
+                generation,
+            )
+        });
+        ids[i] = match cache.kept.get_mut(&key) {
+            Some(k) if k.text.is_some() == leaf => {
+                // Taffy forgets what it worked out for a changed node and the boxes around it.
+                if k.style != style {
+                    let _ = tree.set_style(k.id, style.clone());
+                    k.style = style;
+                }
+                if k.children != kids {
+                    let _ = tree.set_children(k.id, &kids);
+                    k.children = kids;
+                }
+                if k.text != text {
+                    let _ = tree.mark_dirty(k.id);
+                    k.text = text;
+                }
+                k.frame = frame;
+                k.id
+            }
+            _ => {
+                if let Some(old) = cache.kept.remove(&key) {
+                    let _ = tree.remove(old.id);
+                }
+                let id = if leaf {
+                    tree.new_leaf_with_context(style.clone(), key)
+                } else {
+                    // Children through set_children: one kept from another parent leaves it there
+                    // (new_with_children would leave it listed under both).
+                    tree.new_leaf(style.clone())
+                        .and_then(|id| tree.set_children(id, &kids).map(|_| id))
+                }
+                .expect("taffy node");
+                cache.kept.insert(
+                    key,
+                    Kept {
+                        id,
+                        style,
+                        children: kids,
+                        text,
+                        frame,
+                    },
+                );
+                id
+            }
+        };
     }
+    // Elements gone since the last frame.
+    cache.kept.retain(|_, k| {
+        if k.frame != frame {
+            let _ = tree.remove(k.id);
+        }
+        k.frame == frame
+    });
     let available = Size {
         width: AvailableSpace::Definite(width),
         height: AvailableSpace::Definite(height),
@@ -409,7 +533,9 @@ pub fn build_with(root: El, width: f32, height: f32, hook: &mut dyn FnMut(&mut F
             style,
             |_, _| 0.0,
             |known, avail| {
-                let Some(&mut i) = ctx else { return Size::ZERO };
+                let Some(&i) = ctx.and_then(|key| texts.get(key)) else {
+                    return Size::ZERO;
+                };
                 let (Some(text), Some(ts)) = (nodes[i].content_text(), nodes[i].text.as_ref()) else {
                     return Size::ZERO;
                 };
@@ -621,6 +747,41 @@ mod tests {
         assert_eq!(hit(&f, 10.0, 70.0), vec![0]);
         // The clipped child sticks out at x 90..100 but cannot be hit there.
         assert_eq!(keys(95.0, 65.0), Vec::<String>::new());
+    }
+
+    #[test]
+    fn kept_layout_matches_a_fresh_one() {
+        // Two siblings with one key; a text moves from one to the other, changes and goes.
+        let tree = |under_second: bool, words: Option<&str>| {
+            let text = words.map(|w| label(w, 12.0, "#fff").key("t"));
+            let a = row().key("dup").s(|s| s.gap(4.0).padding(2.0));
+            let b = row().key("dup").s(|s| s.gap(4.0).padding(3.0));
+            let (a, b) = match (under_second, text) {
+                (false, Some(t)) => (a.child(t), b),
+                (true, Some(t)) => (a, b.child(t)),
+                (_, None) => (a, b),
+            };
+            row()
+                .s(|s| s.w(300).h(60))
+                .child(a)
+                .child(view().s(|s| s.w(10).h(10)))
+                .child(b)
+        };
+        let steps = [
+            (false, Some("one")),
+            (true, Some("one")),
+            (true, Some("three three three")),
+            (false, None),
+            (false, Some("x")),
+            (true, Some("x")),
+        ];
+        let mut cache = LayoutCache::default();
+        for (under_second, words) in steps {
+            let kept = build_kept(tree(under_second, words), 300.0, 60.0, &mut |_| {}, &mut cache);
+            let fresh = build(tree(under_second, words), 300.0, 60.0);
+            let rects = |f: &Frame| f.nodes.iter().map(|n| (n.ident, n.rect)).collect::<Vec<_>>();
+            assert_eq!(rects(&kept), rects(&fresh), "{under_second} {words:?}");
+        }
     }
 
     #[test]

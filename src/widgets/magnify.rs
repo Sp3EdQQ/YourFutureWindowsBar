@@ -250,10 +250,9 @@ pub fn magnify_row(el: El, id: RowId, row: Rc<dyn Fn() -> Row>, on_resize: Optio
         let extra = (width - 2.0 * r.inset - base).max(0.0);
         let u = (x - r.inset - r.anchor * extra).clamp(-r.slot, base + r.slot);
         ROWS.with(|rows| rows.borrow_mut().pointer.insert(id, u));
-        // Only the row's own window changes. It renders on the next loop turn, not at the next
-        // vsync: the frame clock waits on DwmFlush, which on a still screen (only the cursor
-        // moving) may not come until something else draws, and the hover then lagged behind.
-        // A fast mouse still makes one render at a time: Present holds at most one frame.
+        // Only the row's own window changes. It renders on the next loop turn if its swap chain
+        // can take a frame (the last one is on screen), else as soon as it can: a fast mouse
+        // makes one render a refresh, with the pointer where it is by then.
         crate::ui::window::invalidate_event_window();
         watch(id);
     })
