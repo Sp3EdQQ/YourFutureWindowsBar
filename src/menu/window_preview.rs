@@ -817,7 +817,7 @@ pub fn click_app(key: &str) -> bool {
             s.window.clone()
         });
         if let Some(w) = window {
-            w.activate();
+            super::activate_popup(&w);
         }
     }
     true

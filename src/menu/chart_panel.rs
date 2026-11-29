@@ -1392,7 +1392,7 @@ pub fn open_chart_panel(source: ChartSource) {
     // Development screenshots open it without taking the focus from the app in front.
     let capture = cfg!(debug_assertions) && std::env::var_os("WINDOWSBAR_RS_CAPTURE_CHART").is_some();
     if !capture {
-        win.activate();
+        super::activate_popup(&win);
     }
 }
 

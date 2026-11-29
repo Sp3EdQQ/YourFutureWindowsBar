@@ -236,6 +236,10 @@ thread_local! {
     static CURRENT: Cell<Option<isize>> = const { Cell::new(None) };
     /// The window whose pointer callbacks are running.
     static EVENT_WINDOW: Cell<Option<isize>> = const { Cell::new(None) };
+    /// Whether a press on a window that takes no activation takes the foreground anyway.
+    static PRESS_ACTIVATES: RefCell<Option<Rc<dyn Fn(HWND) -> bool>>> = const { RefCell::new(None) };
+    /// A press is taking the foreground (`press_activate`) right now.
+    static PRESS_ACTIVATING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Renders the window whose view is running once more at its next frame (when the frame drawn
@@ -382,11 +386,34 @@ pub fn on_any_press(f: impl Fn(HWND, Option<String>) + 'static) -> crate::util::
     Box::new(move || PRESS_HOOKS.with(|h| h.borrow_mut().retain(|(i, _)| *i != id)))
 }
 
+/// A left or right press on a window that takes no activation (`no_activate`) takes the
+/// foreground anyway when `f(window)` says so, before the press is handled. Over a full-screen
+/// app (a game) the dock does as Explorer's taskbar does there: otherwise the popup holding the
+/// foreground (the Start menu) closes on the press, Windows hands the foreground back to the app,
+/// and the app comes up over the dock and gets the button's release.
+pub fn set_press_activates(f: impl Fn(HWND) -> bool + 'static) {
+    PRESS_ACTIVATES.with(|p| *p.borrow_mut() = Some(Rc::new(f)));
+}
+
+fn press_activate(hwnd: HWND) {
+    let Some(f) = PRESS_ACTIVATES.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    if unsafe { GetForegroundWindow() } != hwnd && f(hwnd) {
+        PRESS_ACTIVATING.with(|a| a.set(true));
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+        PRESS_ACTIVATING.with(|a| a.set(false));
+    }
+}
+
 fn state_of(hwnd: HWND) -> Option<Rc<RefCell<WinState>>> {
     WINDOWS.with(|w| w.borrow().get(&(hwnd.0 as isize)).cloned())
 }
 
-/// A window handle; cheap to clone. The window lives until `close` (or WM_CLOSE).
+/// A window handle; cheap to clone. The window lives until `close` (or WM_CLOSE, except a
+/// `no_activate` window).
 #[derive(Clone)]
 pub struct Window {
     hwnd: HWND,
@@ -2702,6 +2729,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN) && state.borrow().options.no_activate {
+                press_activate(hwnd);
+            }
             let (px, py) = lparam_point(lp);
             {
                 let mut s = state.borrow_mut();
@@ -2742,12 +2772,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(1)
         }
         WM_MOUSEACTIVATE if state.borrow().options.no_activate => LRESULT(MA_NOACTIVATE as isize),
+        // Alt+F4 while a window that takes no activation is in front (the dock, after a press over
+        // a full-screen app): it stays. Such windows are closed only by `close`.
+        WM_CLOSE if state.borrow().options.no_activate => LRESULT(0),
         WM_ACTIVATE => {
             let cb = state.borrow().on_activate.clone();
             if let Some(cb) = cb {
                 let other = HWND(lp.0 as *mut _);
+                let other = (!other.is_invalid()).then_some(other);
                 let active = (wp.0 & 0xffff) as u32 != WA_INACTIVE;
-                crate::rt::guard("activate", || cb(active, (!other.is_invalid()).then_some(other)));
+                if !active && PRESS_ACTIVATING.with(Cell::get) {
+                    // Losing the activation to a press that takes the foreground: the popup's light
+                    // dismiss runs once the switch is done. Hidden in the middle of it, the active
+                    // popup would make Windows activate another window (the full-screen app).
+                    crate::rt::set_timeout(0, move || {
+                        crate::rt::guard("activate", || cb(false, other));
+                    });
+                } else {
+                    crate::rt::guard("activate", || cb(active, other));
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }

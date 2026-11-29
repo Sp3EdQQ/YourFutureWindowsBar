@@ -390,6 +390,8 @@ pub fn run(argv: &[String]) -> i32 {
     crate::focus::init();
     crate::shortcuts::init();
     start_shell_events(on_event);
+    // Over a full-screen app a press on the dock takes the foreground, as on Explorer's taskbar.
+    crate::ui::window::set_press_activates(crate::native::dock_window::press_takes_foreground);
     taskbar_prefs::watch_taskbar_prefs();
     dock::set_gallery_opener(open_gallery);
     // The settings/widgets window is listed on the dock while it is open, like any app.

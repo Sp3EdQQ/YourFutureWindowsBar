@@ -17,9 +17,10 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DWMWA_EXCLUDED_FROM_PEEK, DwmSe
 
 use super::shell_events::{ShellEvent, on_shell_event};
 use super::win32::{
-    ABS_AUTOHIDE, SW_HIDE, SW_SHOWNA, cursor_pos, exe_path_of, explorer_tray, foreground_window, fullscreen_app_active,
-    is_window_visible, key, monitor_of, raise_topmost, set_taskbar_state, show_window, show_window_async, taskbar_state,
-    window_class, window_pid, window_rect,
+    ABS_AUTOHIDE, SW_HIDE, SW_SHOWNA, activate_window, cursor_pos, exe_path_of, explorer_tray, foreground_window,
+    from_key, fullscreen_app_active, is_minimized, is_window_visible, key, key_held, monitor_of, popup_menu_visible,
+    raise_topmost, set_taskbar_state, show_window, show_window_async, taskbar_state, window_class, window_pid,
+    window_rect,
 };
 use crate::config::config_dir;
 use crate::rt;
@@ -47,6 +48,96 @@ fn exclude_from_peek(hwnd: HWND) {
 
 thread_local! {
     static SHELL_HOSTS: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
+    /// The full-screen app each bar (by window) last gave way to, kept while the dock's own
+    /// windows or the shell's are in front of it (`over_fullscreen`).
+    static BEHIND: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+}
+
+/// Whether two windows are on the same monitor.
+fn same_screen(a: HWND, b: HWND) -> bool {
+    let (a, _) = monitor_of(a);
+    let (b, _) = monitor_of(b);
+    a.left == b.left && a.top == b.top
+}
+
+/// Whether a full-screen app owns `bar`'s screen now (`shell_fs`: Explorer's ABN_FULLSCREENAPP,
+/// which does not say which monitor, so only a window in front on `bar`'s screen counts): the
+/// window in front, unless it is one of the dock's own or a shell surface (Start, Search, a
+/// flyout, Task View). The app is noted for `over_fullscreen`; while the dock's windows or the
+/// shell's are in front of it, the app noted before stays noted.
+pub(crate) fn fullscreen_in_front(bar: HWND, shell_fs: bool) -> bool {
+    let fg = foreground_window();
+    if fg.is_some_and(|w| window_pid(w) == std::process::id()) || shell_surface_in_front() {
+        return false;
+    }
+    let app = (shell_fs && fg.is_some_and(|w| same_screen(w, bar))) || fullscreen_app_active(Some(bar));
+    BEHIND.with(|b| {
+        let mut b = b.borrow_mut();
+        match fg.filter(|_| app) {
+            Some(w) => b.insert(key(bar), key(w)),
+            None => b.remove(&key(bar)),
+        }
+    });
+    app
+}
+
+/// The full-screen app noted behind `bar`, while it is still up.
+fn app_behind(bar: HWND) -> Option<HWND> {
+    let app = from_key(BEHIND.with(|b| b.borrow().get(&key(bar)).copied())?);
+    (is_window_visible(app) && !is_minimized(app)).then_some(app)
+}
+
+/// Whether `hwnd` (a bar or a popup) is over a full-screen app (a game) that the bar of its screen
+/// gave way to, the app still up behind it. There the app takes the foreground back whenever the
+/// dock leaves it, and covers the dock and its popups (many games raise themselves when activated):
+/// a press there takes the foreground (`press_takes_foreground`), as on Explorer's taskbar, and a
+/// popup opening there takes it too (`crate::menu::activate_popup`).
+pub fn over_fullscreen(hwnd: HWND) -> bool {
+    BEHIND
+        .with(|b| b.borrow().keys().copied().collect::<Vec<_>>())
+        .into_iter()
+        .any(|bar| same_screen(from_key(bar), hwnd) && app_behind(from_key(bar)).is_some())
+}
+
+/// Whether a press on `hwnd`, a window that takes no activation, takes the foreground
+/// (`crate::ui::window::set_press_activates`): over a full-screen app. The bars are judged again
+/// once the buttons are up, so a press that opened nothing gives the foreground back to the app.
+pub fn press_takes_foreground(hwnd: HWND) -> bool {
+    let on = over_fullscreen(hwnd);
+    if on {
+        recheck_after_press();
+    }
+    on
+}
+
+/// A mouse button is down in the input handled so far (not the async state: a release still
+/// queued counts as down).
+fn buttons_held() -> bool {
+    [0x01, 0x02, 0x04].into_iter().any(key_held)
+}
+
+/// After the shell's flyouts had their moment to take the foreground (`toggle_flyout`).
+fn recheck_after_press() {
+    rt::set_timeout(600, || {
+        if buttons_held() {
+            return recheck_after_press();
+        }
+        for d in DockWindow::all() {
+            d.check_fullscreen();
+        }
+    });
+}
+
+/// `bar` took the foreground for a press over a full-screen app: once the press is over and no
+/// popup (or Win32 menu) holds it, the app gets the foreground back and the bar gives way to it
+/// again, as when the Start menu closes over it. True when it was handed back.
+pub(crate) fn give_back_foreground(bar: HWND) -> bool {
+    if foreground_window() != Some(bar) || crate::menu::popup_open() || buttons_held() || popup_menu_visible() {
+        return false;
+    }
+    let Some(app) = app_behind(bar) else { return false };
+    activate_window(app);
+    true
 }
 
 /// Whether the window in front is part of the shell (Start, Search, a flyout, Task View).
@@ -846,11 +937,13 @@ impl DockWindow {
             return false;
         }
         let hwnd = self.hwnd();
+        give_back_foreground(hwnd);
         let shell_fs = self.0.borrow().shell_fullscreen;
-        let in_use = crate::menu::popup_open() || foreground_window().is_some_and(|w| window_pid(w) == std::process::id());
-        let fullscreen = !in_use
-            && !shell_surface_in_front()
-            && ((shell_fs && self.foreground_on_own_screen()) || fullscreen_app_active(Some(hwnd)));
+        let in_use =
+            crate::menu::popup_open() || foreground_window().is_some_and(|w| window_pid(w) == std::process::id());
+        // Judged even while in use, so the app behind the dock's popups stays noted.
+        let app = fullscreen_in_front(hwnd, shell_fs);
+        let fullscreen = !in_use && app;
         if fullscreen != self.0.borrow().hidden_for_fullscreen {
             self.0.borrow_mut().hidden_for_fullscreen = fullscreen;
             // Back over the app: above it too, when the app is always on top (many games are).
@@ -885,14 +978,6 @@ impl DockWindow {
         }
         // Shown again, an auto-hidden dock stays slid away until the pointer calls it.
         self.sync_cloak();
-    }
-
-    /// ABN_FULLSCREENAPP does not say which monitor: only the dock's own screen counts.
-    fn foreground_on_own_screen(&self) -> bool {
-        let Some(fg) = foreground_window() else { return false };
-        let (a, _) = monitor_of(fg);
-        let (b, _) = monitor_of(self.hwnd());
-        a.left == b.left && a.top == b.top
     }
 
     fn on_shell_event(&self, e: &ShellEvent) {
@@ -1010,6 +1095,7 @@ impl DockWindow {
         if let Some(off) = off {
             off();
         }
+        BEHIND.with(|b| b.borrow_mut().remove(&key(self.hwnd())));
         self.unreserve();
         self.restore_taskbar();
         if self.bar() == Bar::Second {
