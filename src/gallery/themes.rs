@@ -207,7 +207,7 @@ impl Token {
             Token::Accent => "Akcent",
             Token::Text => "Tekst",
             Token::Dock => "Pasek",
-            Token::Surface => "Okna i menu",
+            Token::Surface => "Okna",
         }
     }
 
@@ -216,7 +216,9 @@ impl Token {
             Token::Accent => "Zaznaczenia, przełączniki, suwaki i przyciski. Napisy na nim są białe.",
             Token::Text => "Napisy na pasku, w menu i w tym oknie; jaśniejsze odcienie dobierają się same.",
             Token::Dock => "Szkło paska (jego krycie ustawisz na stronie Pasek zadań).",
-            Token::Surface => "Menu, podglądy, karty widżetów i okno ustawień.",
+            Token::Surface => {
+                "Okno ustawień, karty widżetów, pola i listy. Menu i podglądy mają kolor paska; ten dostają tylko przy materiale paska „Brak”."
+            }
         }
     }
 
@@ -627,7 +629,8 @@ fn warnings(seeds: &Seeds, p: &Palette) -> Vec<String> {
 }
 
 /// The custom theme's preview: its dock on its backdrop, beside a menu drawn in its colours
-/// (text, secondary text, a button in the accent with white text, a link in the accent).
+/// (text, secondary text, a button in the accent with white text, a link in the accent) on the
+/// menus' own colour, `theme::menu_color`.
 fn custom_preview(p: &Palette) -> El {
     let backdrop = backdrop(p);
     let text = css(p.text);
@@ -640,11 +643,11 @@ fn custom_preview(p: &Palette) -> El {
                 .gap(8)
                 .padding(12)
                 .radius(10)
-                .bg(css(p.popup))
+                .bg(css(crate::theme::menu_color(p)))
                 .border_width(1)
                 .border_color(css(p.ink.with_alpha(0.1)))
         })
-        .child(label("Okno i menu", 13, text.as_str()).s(|s| s.weight(700)))
+        .child(label("Menu", 13, text.as_str()).s(|s| s.weight(700)))
         .child(label("Tekst pomocniczy w menu", 11, muted.as_str()))
         .child(
             row()
