@@ -4,8 +4,15 @@
 //! spring); colours move channel by channel.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::BOOL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
 
 use super::color::Color;
 use super::style::{Animation, Easing, Prop, StateStyle, Transform, Transition};
@@ -15,6 +22,66 @@ static STILL: AtomicBool = AtomicBool::new(false);
 
 pub fn set_still(still: bool) {
     STILL.store(still, Ordering::Relaxed);
+}
+
+/// Reduced motion: Windows' "Animation effects" is off (Settings > Accessibility > Visual
+/// effects), the switch browsers read for `prefers-reduced-motion`. Nothing travels, grows or
+/// shrinks: transitions of position, size and transform jump to their end (after their delay,
+/// still ending, so `onTransitionEnd` fires), `motionFrom` keeps only its opacity, and keyframe
+/// animations that move stand still. Fades, colour changes and opacity pulses run on.
+static REDUCED: AtomicBool = AtomicBool::new(false);
+
+pub fn reduced_motion() -> bool {
+    REDUCED.load(Ordering::Relaxed)
+}
+
+pub fn set_reduced_motion(reduced: bool) {
+    REDUCED.store(reduced, Ordering::Relaxed);
+}
+
+/// SPI_GETCLIENTAREAANIMATION: whether Windows animates (the "Animation effects" switch).
+const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+/// SPI_SETCLIENTAREAANIMATION: the action of the WM_SETTINGCHANGE sent when that switch flips.
+const SPI_SETCLIENTAREAANIMATION: u32 = 0x1043;
+
+/// Windows animates: "Animation effects" is on (or cannot be read).
+fn system_animates() -> bool {
+    let mut on = BOOL(1);
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SYSTEM_PARAMETERS_INFO_ACTION(SPI_GETCLIENTAREAANIMATION),
+            0,
+            Some(&mut on as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    ok.is_err() || on.as_bool()
+}
+
+/// Reduces motion while Windows' "Animation effects" is off, now and whenever it is switched;
+/// a switch shows from the next transition on.
+pub fn follow_system_motion() {
+    set_reduced_motion(!system_animates());
+    std::mem::forget(crate::native::shell_events::on_shell_event(|e| {
+        if let crate::native::shell_events::ShellEvent::Setting { action, .. } = e
+            && *action == SPI_SETCLIENTAREAANIMATION
+        {
+            set_reduced_motion(!system_animates());
+        }
+    }));
+}
+
+/// A change of `prop` moves something on screen: position, size or transform.
+fn moves(prop: Prop) -> bool {
+    matches!(
+        prop,
+        Prop::Width | Prop::Height | Prop::Top | Prop::Right | Prop::Bottom | Prop::Left | Prop::Transform
+    )
+}
+
+/// Keyframe animation `a` moves its element (a transform in its keyframes).
+fn shifts(a: &Animation) -> bool {
+    a.from.transform.is_some() || a.to.as_ref().is_some_and(|t| t.transform.is_some())
 }
 
 /// Tarve's easing curves.
@@ -108,11 +175,36 @@ struct Track {
 }
 
 impl Track {
+    /// Shows `target`, not moving.
+    fn at(target: Value, now: Instant) -> Track {
+        Track {
+            target,
+            from: target,
+            start: now,
+            duration_ms: 0.0,
+            easing: Easing::Linear,
+            running: false,
+        }
+    }
+
+    /// From `from` to `target` through `t`, after its delay; `instant`: in no time (reduced
+    /// motion), reaching `target` once the delay is over.
+    fn through(from: Value, target: Value, t: Transition, now: Instant, instant: bool) -> Track {
+        Track {
+            target,
+            from,
+            start: now + Duration::from_secs_f32(t.delay.max(0.0) / 1000.0),
+            duration_ms: if instant { 0.0 } else { t.duration },
+            easing: t.easing,
+            running: true,
+        }
+    }
+
     fn value(&self, now: Instant) -> (Value, bool) {
         if !self.running {
             return (self.target, true);
         }
-        if now <= self.start {
+        if now < self.start || (now == self.start && self.duration_ms > 0.0) {
             return (self.from, false);
         }
         let elapsed = now.duration_since(self.start).as_secs_f32() * 1000.0;
@@ -145,6 +237,8 @@ pub struct Motion {
     anims_seen: Vec<u64>,
     /// Transitions that reached their target this frame (`onTransitionEnd`).
     finished: Vec<(u64, Prop)>,
+    /// Reduced motion for this frame (`REDUCED`, read as it begins).
+    reduced: bool,
 }
 
 impl Motion {
@@ -172,7 +266,8 @@ impl Motion {
     }
 
     /// `value`, with `from` (`motionFrom`) as where a new element's value starts: it moves to
-    /// `target` through `transition` (none: it shows `target` at once).
+    /// `target` through `transition` (none: it shows `target` at once). Under reduced motion a
+    /// property that moves gets there in no time.
     pub fn value_from(
         &mut self,
         ident: u64,
@@ -187,89 +282,45 @@ impl Motion {
         // A target that is not a number never equals itself: a transition to it would restart
         // every frame and keep the window rendering for good. It shows as it is.
         let transition = if target.finite() { transition } else { None };
-        match self.tracks.get_mut(&key) {
-            None => {
-                let enter = match (from, transition) {
-                    (Some(f), Some(t))
-                        if t.duration > 0.0
-                            && f != target
-                            && std::mem::discriminant(&f) == std::mem::discriminant(&target) =>
-                    {
-                        Some((f, t))
-                    }
-                    _ => None,
-                };
-                let track = match enter {
-                    Some((f, t)) => Track {
-                        target,
-                        from: f,
-                        start: now + std::time::Duration::from_secs_f32(t.delay.max(0.0) / 1000.0),
-                        duration_ms: t.duration,
-                        easing: t.easing,
-                        running: true,
-                    },
-                    None => Track {
-                        target,
-                        from: target,
-                        start: now,
-                        duration_ms: 0.0,
-                        easing: Easing::Linear,
-                        running: false,
-                    },
-                };
-                let (value, done) = track.value(now);
-                if !done {
-                    self.running = true;
+        let same_kind = |a: &Value, b: &Value| std::mem::discriminant(a) == std::mem::discriminant(b);
+        let instant = self.reduced && moves(prop);
+        let track = match self.tracks.entry(key) {
+            Entry::Vacant(slot) => slot.insert(match (from, transition) {
+                (Some(f), Some(t)) if t.duration > 0.0 && f != target && same_kind(&f, &target) => {
+                    Track::through(f, target, t, now, instant)
                 }
-                self.tracks.insert(key, track);
-                value
-            }
-            Some(track) => {
+                _ => Track::at(target, now),
+            }),
+            Entry::Occupied(slot) => {
+                let track = slot.into_mut();
                 if track.target != target {
                     let (shown, _) = track.value(now);
-                    match transition {
-                        Some(t)
-                            if t.duration > 0.0
-                                && std::mem::discriminant(&shown) == std::mem::discriminant(&target) =>
-                        {
-                            *track = Track {
-                                target,
-                                from: shown,
-                                start: now + std::time::Duration::from_secs_f32(t.delay.max(0.0) / 1000.0),
-                                duration_ms: t.duration,
-                                easing: t.easing,
-                                running: true,
-                            };
+                    *track = match transition {
+                        Some(t) if t.duration > 0.0 && same_kind(&shown, &target) => {
+                            Track::through(shown, target, t, now, instant)
                         }
-                        _ => {
-                            *track = Track {
-                                target,
-                                from: target,
-                                start: now,
-                                duration_ms: 0.0,
-                                easing: Easing::Linear,
-                                running: false,
-                            }
-                        }
-                    }
+                        _ => Track::at(target, now),
+                    };
                 }
-                let (value, done) = track.value(now);
-                if done {
-                    if track.running {
-                        self.finished.push(key);
-                    }
-                    track.running = false;
-                } else {
-                    self.running = true;
-                }
-                value
+                track
             }
+        };
+        let (value, done) = track.value(now);
+        if done {
+            if track.running {
+                self.finished.push(key);
+            }
+            track.running = false;
+        } else {
+            self.running = true;
         }
+        value
     }
 
     /// The eased progress (0–1, from `from` towards `to`) of element `ident`'s keyframe
     /// `animation` now, or None once it has run its iterations (the style's own values show
-    /// again). A changed animation starts over; an unchanged one runs on.
+    /// again). A changed animation starts over; an unchanged one runs on. In focus mode none runs,
+    /// under reduced motion none that moves.
     pub fn animate(&mut self, ident: u64, animation: &Animation, now: Instant) -> Option<f32> {
         self.anims_seen.push(ident);
         let track = self.anims.entry(ident).or_insert_with(|| AnimTrack {
@@ -283,7 +334,8 @@ impl Motion {
             };
         }
         let a = &track.animation;
-        if a.duration.is_nan() || a.duration <= 0.0 || !a.duration.is_finite() || STILL.load(Ordering::Relaxed) {
+        let still = STILL.load(Ordering::Relaxed) || (self.reduced && shifts(a));
+        if a.duration.is_nan() || a.duration <= 0.0 || !a.duration.is_finite() || still {
             return None;
         }
         let elapsed = now.saturating_duration_since(track.start).as_secs_f32() * 1000.0 - a.delay.max(0.0);
@@ -306,11 +358,12 @@ impl Motion {
         std::mem::take(&mut self.finished)
     }
 
-    /// Starts a frame: forget which tracks ran.
+    /// Starts a frame: forget which tracks ran, and take up the reduced-motion setting.
     pub fn begin(&mut self) {
         self.seen.clear();
         self.anims_seen.clear();
         self.running = false;
+        self.reduced = reduced_motion();
     }
 
     /// Ends a frame: drops the tracks of elements no longer there. True while some track runs
@@ -443,5 +496,77 @@ mod tests {
         let mut p = StateStyle::new();
         keyframes(&mut p, &a, 0.5);
         assert!((p.opacity.unwrap() - 0.675).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reduced_motion_jumps_what_moves_and_keeps_fades() {
+        // The frame's flag, not the process-wide one: tests run in parallel.
+        let mut m = Motion {
+            reduced: true,
+            ..Motion::default()
+        };
+        let t0 = Instant::now();
+        let tr = Some(Transition::new(260.0, Easing::EaseOut));
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        // A transform (the dock hiding) takes 0 ms, and its transition still ends.
+        let shown = Value::Transform(Transform::IDENTITY);
+        let hidden = Value::Transform(Transform::translate(0.0, 40.0));
+        assert_eq!(m.value(1, Prop::Transform, shown, tr, t0), shown);
+        assert_eq!(m.value(1, Prop::Transform, hidden, tr, t0), hidden);
+        assert_eq!(m.take_finished(), vec![(1, Prop::Transform)]);
+        assert!(m.running_props(1).is_empty());
+
+        // motionFrom keeps only its opacity: the position is there at once (and its transition
+        // ends, as the bar's colour sweep waits for), the fade runs.
+        let top = m.value_from(2, Prop::Top, Value::Num(0.0), tr, t0, Some(Value::Num(-40.0)));
+        assert_eq!(top, Value::Num(0.0));
+        assert_eq!(m.take_finished(), vec![(2, Prop::Top)]);
+        let fade = Some(Value::Num(0.0));
+        assert_eq!(
+            m.value_from(2, Prop::Opacity, Value::Num(1.0), tr, t0, fade),
+            Value::Num(0.0)
+        );
+        let mid = m
+            .value_from(2, Prop::Opacity, Value::Num(1.0), tr, ms(130), fade)
+            .num()
+            .unwrap();
+        assert!(mid > 0.0 && mid < 1.0, "{mid}");
+
+        // A colour still blends.
+        let (dark, light) = (Value::Color(Color::TRANSPARENT), Value::Color(Color::WHITE));
+        let linear = Some(Transition::new(100.0, Easing::Linear));
+        m.value(3, Prop::Background, dark, linear, t0);
+        m.value(3, Prop::Background, light, linear, t0);
+        let half = m.value(3, Prop::Background, light, linear, ms(50)).color().unwrap();
+        assert!((half.a - 0.5).abs() < 0.01, "{half:?}");
+
+        // A delay is still waited out; then the size jumps.
+        let delayed = Some(Transition {
+            delay: 100.0,
+            ..Transition::new(200.0, Easing::Linear)
+        });
+        m.value(4, Prop::Width, Value::Num(10.0), delayed, t0);
+        assert_eq!(m.value(4, Prop::Width, Value::Num(20.0), delayed, t0), Value::Num(10.0));
+        assert_eq!(
+            m.value(4, Prop::Width, Value::Num(20.0), delayed, ms(101)),
+            Value::Num(20.0)
+        );
+        assert_eq!(m.take_finished(), vec![(4, Prop::Width)]);
+
+        // A bounce stands still; an opacity pulse runs on.
+        let bounce = Animation::new(StateStyle::new().transform(Transform::IDENTITY), 120.0)
+            .to(StateStyle::new().transform(Transform::translate(0.0, -12.0)))
+            .easing(Easing::Linear);
+        assert_eq!(m.animate(5, &bounce, ms(60)), None);
+        let pulse = Animation::new(StateStyle::new().opacity(0.35), 600.0).easing(Easing::Linear);
+        m.animate(6, &pulse, t0);
+        let p = m.animate(6, &pulse, ms(300)).unwrap();
+        assert!((p - 0.5).abs() < 0.01, "{p}");
+
+        // With motion on, the same transform moves.
+        m.reduced = false;
+        assert_eq!(m.value(1, Prop::Transform, shown, tr, t0), hidden);
+        assert!(m.take_finished().is_empty());
     }
 }
