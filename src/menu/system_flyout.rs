@@ -1137,7 +1137,7 @@ pub fn open_system_flyout(page: Page, anchor: &str) {
     place();
     win.show(true);
     win.render_now();
-    win.activate();
+    super::activate_popup(&win);
 }
 
 pub fn close_system_flyout() {

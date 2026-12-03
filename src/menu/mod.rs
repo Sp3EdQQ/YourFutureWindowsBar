@@ -25,6 +25,16 @@ pub use dock_menu::{
 pub use hover_tip::{hide_tip, hover_tip, init_hover_tip};
 pub use window_preview::{click_app, hide_preview, hover_app, init_window_preview, preview_open};
 
+/// Brings a popup to the front with the keyboard. Over a full-screen app (a game) the foreground
+/// may stay with the app (the popup opened without a press on the dock that took it first): the
+/// popup then takes it as the Start menu does, or the app would stay in front of it.
+pub fn activate_popup(win: &crate::ui::window::Window) {
+    win.activate();
+    if !win.is_focused() && crate::native::dock_window::over_fullscreen(win.hwnd()) {
+        crate::native::win32::take_foreground(win.hwnd());
+    }
+}
+
 /// A menu, preview, flyout, peek, chart, the to-do panel or the Start menu of the dock is open.
 pub fn popup_open() -> bool {
     menu_open()

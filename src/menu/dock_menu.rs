@@ -582,7 +582,7 @@ pub fn show_dock_menu_with(menu: Menu, activate: bool) {
     let capture = cfg!(debug_assertions) && std::env::var_os("WINDOWSBAR_RS_CAPTURE_MENU").is_some();
     if activate && !capture {
         remember_foreground();
-        window.activate();
+        super::activate_popup(&window);
     } else if !activate {
         // Opened under a drag (an icon brought over the tray's arrow): the dragged icon's copy
         // stays above it.
@@ -624,7 +624,7 @@ pub fn activate_dock_menu(id: &str) {
     }
     remember_foreground();
     if let Some(w) = STATE.with(|s| s.borrow().window.clone()) {
-        w.activate();
+        super::activate_popup(&w);
     }
 }
 
