@@ -388,6 +388,8 @@ pub fn run(argv: &[String]) -> i32 {
     crate::theme::follow_look();
     crate::widgets::builtin::register_all();
     crate::focus::init();
+    // Windows' "Animation effects" off: nothing on the dock travels or grows.
+    crate::ui::anim::follow_system_motion();
     crate::shortcuts::init();
     start_shell_events(on_event);
     // Over a full-screen app a press on the dock takes the foreground, as on Explorer's taskbar.
