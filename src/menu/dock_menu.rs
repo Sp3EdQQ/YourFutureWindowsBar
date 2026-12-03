@@ -29,12 +29,48 @@ const PANEL_WIDTH: f32 = 288.0;
 const PANEL_ID: &str = "dock-menu-panel";
 const VK_ESCAPE: u32 = 0x1b;
 
-/// The grid panel's layout: padding, cell size and gap, five cells per row (logical px).
-mod grid {
-    pub const PADDING: f32 = 8.0;
-    pub const CELL: f32 = 40.0;
-    pub const GAP: f32 = 4.0;
-    pub const COLUMNS: usize = 5;
+/// A grid panel's layout (logical px): what is drawn and where an open grid's cells are on screen
+/// (grid_cell_rect) both come from here.
+#[derive(Clone, Copy)]
+struct Grid {
+    /// The panel's rim (border); it takes room in the layout, outside the padding.
+    rim: f32,
+    padding: f32,
+    cell: f32,
+    gap: f32,
+    columns: usize,
+    /// The icon drawn in the middle of each cell.
+    icon: f32,
+    cell_radius: f32,
+    panel_radius: f32,
+}
+
+impl Grid {
+    const DEFAULT: Grid = Grid {
+        rim: 1.0,
+        padding: 8.0,
+        cell: 40.0,
+        gap: 4.0,
+        columns: 5,
+        icon: 20.0,
+        cell_radius: 8.0,
+        panel_radius: 14.0,
+    };
+    /// `Menu::small_icons`: as compact as Windows' hidden-icons flyout.
+    const SMALL: Grid = Grid {
+        rim: 1.0,
+        padding: 6.0,
+        cell: 32.0,
+        gap: 2.0,
+        columns: 5,
+        icon: 16.0,
+        cell_radius: 6.0,
+        panel_radius: 10.0,
+    };
+
+    fn of(menu: &Menu) -> Grid {
+        if menu.small_icons { Grid::SMALL } else { Grid::DEFAULT }
+    }
 }
 
 struct State {
@@ -302,7 +338,7 @@ fn menu_row(item: &MenuItem) -> El {
     .child(label(item.label.clone(), 13, color).s(|s| s.flex(1).nowrap().ellipsis().clip()))
 }
 
-fn grid_cell(item: &MenuItem, index: usize) -> El {
+fn grid_cell(item: &MenuItem, index: usize, g: Grid) -> El {
     let select = item.on_select.clone();
     let double = item.on_double_select.clone();
     let mut el = pressable().on_click(move || {
@@ -337,9 +373,9 @@ fn grid_cell(item: &MenuItem, index: usize) -> El {
         }
     }
     el.s(|s| {
-        s.w(grid::CELL)
-            .h(grid::CELL)
-            .radius(8)
+        s.w(g.cell)
+            .h(g.cell)
+            .radius(g.cell_radius)
             .align(Align::Center)
             .justify(Justify::Center)
             .cursor(crate::ui::Cursor::Pointer)
@@ -350,25 +386,27 @@ fn grid_cell(item: &MenuItem, index: usize) -> El {
                     .transform(Transform::scale(0.94)),
             )
     })
-    .child(item_icon(item, "#c7c7cc", 20.0))
+    .child(item_icon(item, "#c7c7cc", g.icon))
 }
 
-fn grid_panel(items: Vec<&MenuItem>) -> El {
-    let rows = items.chunks(grid::COLUMNS).enumerate().map(|(r, chunk)| {
-        row().key(r.to_string()).s(|s| s.gap(grid::GAP)).children(
+fn grid_panel(spec: &Menu) -> El {
+    let g = Grid::of(spec);
+    let items: Vec<&MenuItem> = spec.sections.iter().flatten().collect();
+    let rows = items.chunks(g.columns).enumerate().map(|(r, chunk)| {
+        row().key(r.to_string()).s(|s| s.gap(g.gap)).children(
             chunk
                 .iter()
                 .enumerate()
-                .map(|(c, item)| grid_cell(item, r * grid::COLUMNS + c).key(c.to_string())),
+                .map(|(c, item)| grid_cell(item, r * g.columns + c, g).key(c.to_string())),
         )
     });
     column()
         .s(|s| {
-            s.padding(grid::PADDING)
-                .gap(grid::GAP)
-                .radius(14)
+            s.padding(g.padding)
+                .gap(g.gap)
+                .radius(g.panel_radius)
                 .bg(crate::theme::menu_background())
-                .border_width(1)
+                .border_width(g.rim)
                 .border_color(crate::theme::MENU_RIM)
         })
         .children(rows)
@@ -423,7 +461,7 @@ fn list_panel(spec: &Menu) -> El {
 
 fn menu_view() -> El {
     let panel = match spec() {
-        Some(spec) if spec.grid => Some(grid_panel(spec.sections.iter().flatten().collect())),
+        Some(spec) if spec.grid => Some(grid_panel(&spec)),
         Some(spec) => Some(list_panel(&spec)),
         None => None,
     };
@@ -655,15 +693,40 @@ pub fn grid_cell_rect(id: &str, index: usize) -> Option<Area> {
     if !shown || !spec.grid || spec.id.as_deref() != Some(id) {
         return None;
     }
-    let step = grid::CELL + grid::GAP;
-    let col = (index % grid::COLUMNS) as f32;
-    let row = (index / grid::COLUMNS) as f32;
+    let g = Grid::of(&spec);
+    let step = g.cell + g.gap;
+    let col = (index % g.columns) as f32;
+    let row = (index / g.columns) as f32;
+    let inset = g.rim + g.padding;
     Some(Area {
-        x: (bounds.x as f32 + (grid::PADDING + col * step) * scale).round() as i32,
-        y: (bounds.y as f32 + (grid::PADDING + row * step) * scale).round() as i32,
-        width: (grid::CELL * scale).round() as i32,
-        height: (grid::CELL * scale).round() as i32,
+        x: (bounds.x as f32 + (inset + col * step) * scale).round() as i32,
+        y: (bounds.y as f32 + (inset + row * step) * scale).round() as i32,
+        width: (g.cell * scale).round() as i32,
+        height: (g.cell * scale).round() as i32,
     })
+}
+
+/// The size (logical px) open grid menu `id` draws its icons at, for a dragged icon's copy that
+/// starts over its cell; the default grid's when that menu is not up.
+pub fn grid_icon_size(id: &str) -> f32 {
+    spec()
+        .filter(|s| s.grid && s.id.as_deref() == Some(id))
+        .map_or(Grid::DEFAULT, |s| Grid::of(&s))
+        .icon
+}
+
+/// A grid menu's panel, as the menu window draws it (node id `capture_panel_id()`), for offscreen
+/// captures in development.
+#[cfg(debug_assertions)]
+pub fn capture_grid(spec: &Menu) -> El {
+    view()
+        .s(|s| s.flex(1).align(Align::Start).justify(Justify::Start).padding(16))
+        .child(view().id(PANEL_ID).s(|s| s.shrink(0)).child(grid_panel(spec)))
+}
+
+#[cfg(debug_assertions)]
+pub fn capture_panel_id() -> &'static str {
+    PANEL_ID
 }
 
 /// Whether the point (physical screen px) is over open menu `id`.

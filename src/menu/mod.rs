@@ -19,8 +19,8 @@ use crate::ui::{El, label};
 
 #[allow(unused_imports)] // The tray, hover tips and peeks still to port use the rest.
 pub use dock_menu::{
-    activate_dock_menu, close_dock_menu, grid_cell_rect, hold_dock_menu, init_dock_menu, menu_open, point_on_dock_menu,
-    show_dock_menu, show_dock_menu_with, toggle_dock_menu, update_dock_menu,
+    activate_dock_menu, close_dock_menu, grid_cell_rect, grid_icon_size, hold_dock_menu, init_dock_menu, menu_open,
+    point_on_dock_menu, show_dock_menu, show_dock_menu_with, toggle_dock_menu, update_dock_menu,
 };
 pub use hover_tip::{hide_tip, hover_tip, init_hover_tip};
 pub use window_preview::{click_app, hide_preview, hover_app, init_window_preview, preview_open};
@@ -159,6 +159,9 @@ pub struct Menu {
     /// Icons only, five per row, no header, like the Windows hidden-icons flyout. Clicks do not
     /// close it; it closes when something else comes to the front, a press lands outside or Esc.
     pub grid: bool,
+    /// Grid menus only: small 16 px icons in 32 px cells, as compact as Windows' hidden-icons
+    /// flyout (the tray's). Off: 20 px icons in 40 px cells.
+    pub small_icons: bool,
     /// Names a live menu, so its owner can refresh it while open (update_dock_menu).
     pub id: Option<String>,
 }

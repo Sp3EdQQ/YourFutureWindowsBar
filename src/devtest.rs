@@ -630,6 +630,11 @@ pub fn flyout_capture(path: &Path, what: &str) -> i32 {
     if let Some(page) = what.strip_prefix("todo") {
         return todo_capture(path, page.trim_start_matches(':'));
     }
+    // "grid", "grid:small": the dock menu's icon grid over sample icons, at the apps' size or as
+    // compact as the tray's hidden icons.
+    if let Some(variant) = what.strip_prefix("grid") {
+        return grid_capture(path, variant == ":small");
+    }
     // "start", "start:all", "start:power", "start:search:<text>": the dock's Start menu.
     if let Some(page) = what.strip_prefix("start") {
         let page = page.trim_start_matches(':').to_string();
@@ -691,6 +696,62 @@ pub fn flyout_capture(path: &Path, what: &str) -> i32 {
         for release in holds {
             release();
         }
+        crate::rt::quit(code);
+    });
+    crate::rt::run()
+}
+
+/// The dock menu's grid panel over 13 sample icons: apps' 16 px shell icons (a tray icon arrives
+/// at that size at 100%) and glyphs. Its size is printed as "panel WxH".
+fn grid_capture(path: &Path, small_icons: bool) -> i32 {
+    use crate::menu::{Menu, MenuItem};
+    use crate::native::shell_icon::shell_icon_pixels;
+    crate::theme::follow_look();
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let apps = [
+        "explorer.exe",
+        "System32\\notepad.exe",
+        "System32\\SndVol.exe",
+        "System32\\Taskmgr.exe",
+        "System32\\cmd.exe",
+        "System32\\control.exe",
+        "System32\\mmc.exe",
+    ];
+    let mut items: Vec<MenuItem> = apps
+        .iter()
+        .map(|exe| {
+            let px = shell_icon_pixels(&format!("{root}\\{exe}"), 16)
+                .map(|p| std::rc::Rc::new(crate::ui::image::Pixels::new(p.width, p.height, p.rgba)));
+            MenuItem::new(exe, || {}).image(px)
+        })
+        .collect();
+    for icon in ["settings", "bell", "folder", "search", "star", "download"] {
+        items.push(MenuItem::new(icon, || {}).icon(icon));
+    }
+    let menu = Menu {
+        title: "Ukryte ikony".into(),
+        grid: true,
+        small_icons,
+        sections: vec![items],
+        ..Default::default()
+    };
+    let view = move || crate::menu::dock_menu::capture_grid(&menu);
+    let _ = crate::ui::window::run_view(&view);
+    let path = path.to_path_buf();
+    crate::rt::set_timeout(1000, move || {
+        if let Some(root) = crate::ui::window::run_view(&view) {
+            let frame = crate::ui::layout::build(root, 320.0, 240.0);
+            if let Some(panel) = frame.find_id(crate::menu::dock_menu::capture_panel_id()) {
+                println!("panel {}x{}", panel.rect.w, panel.rect.h);
+            }
+        }
+        let code = match paint_view(&view, 320.0, 240.0, &path) {
+            Ok(()) => 0,
+            Err(error) => {
+                elog!("[flyout-capture] {error}");
+                1
+            }
+        };
         crate::rt::quit(code);
     });
     crate::rt::run()
