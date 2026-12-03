@@ -1,5 +1,5 @@
-//! Embeds the exe's icon (`assets/icon.ico`) and its version info (from `Cargo.toml`) as Windows
-//! resources.
+//! Embeds the exe's icon (`assets/icon.ico`), its version info (from `Cargo.toml`) and its
+//! application manifest as Windows resources.
 //!
 //! The usual crates (`winresource`, `embed-resource`) need `windres` from a full MinGW install on
 //! the GNU toolchain, which Rust's bundled MinGW does not ship. So this script writes the compiled
@@ -11,6 +11,9 @@ use std::path::PathBuf;
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
+/// `CREATEPROCESS_MANIFEST_RESOURCE_ID`: the manifest the loader reads for an exe.
+const PROCESS_MANIFEST: u16 = 1;
 const LANG_NEUTRAL: u16 = 0x0000;
 const LANG_EN_US: u16 = 0x0409;
 /// The Unicode code page, paired with `LANG_EN_US` in the version info's translation.
@@ -28,7 +31,7 @@ fn main() {
         Ok("aarch64") => (0xAA64, 0x0002),
         Ok("x86") => (0x014C, 0x0007),
         other => {
-            println!("cargo:warning=no icon or version info for target arch {other:?}");
+            println!("cargo:warning=no icon, version info or manifest for target arch {other:?}");
             return;
         }
     };
@@ -41,6 +44,12 @@ fn main() {
         id: 1,
         lang: LANG_EN_US,
         data: version_info(),
+    });
+    resources.push(Resource {
+        kind: RT_MANIFEST,
+        id: PROCESS_MANIFEST,
+        lang: LANG_EN_US,
+        data: MANIFEST.as_bytes().to_vec(),
     });
 
     let (section, relocs) = rsrc_section(resources);
@@ -61,6 +70,22 @@ struct Resource {
     lang: u16,
     data: Vec<u8>,
 }
+
+/// The application manifest: only the execution level, as the invoking user (no elevation, no
+/// UI access). An exe without one is checked by Windows' installer detection and looks less
+/// trustworthy to antivirus heuristics. Nothing else (supported OS, DPI awareness, common
+/// controls 6): those would change how the dock runs.
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+"#;
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
