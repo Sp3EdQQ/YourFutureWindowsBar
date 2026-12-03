@@ -385,9 +385,10 @@ fn flame(size: f32, color: &str) -> El {
     .s(|s| s.shrink(0))
 }
 
-/// A routine's streak: lit once today is done, grey while today is still to do.
+/// A routine's streak: lit once today is done (an amber flame, the number in the text colour),
+/// grey while today is still to do.
 fn streak_badge(n: u32, lit: bool) -> El {
-    let color = if lit { FLAME } else { ui::MUTED };
+    let (flame_color, number) = if lit { (FLAME, ui::TEXT) } else { (ui::MUTED, ui::MUTED) };
     row()
         .s(move |s| {
             s.shrink(0)
@@ -397,15 +398,15 @@ fn streak_badge(n: u32, lit: bool) -> El {
                 .padding((0.0, 7.0))
                 .radius(10)
                 .bg(if lit {
-                    // Faint: a denser wash would darken the streak's own background.
+                    // A faint amber wash: the number on it keeps 4.5:1 in light and dark.
                     "rgba(var(--warn),0.1)"
                 } else {
                     "rgba(var(--ink),0.06)"
                 })
                 .transition(Prop::Background, 200.0, Easing::EaseOut)
         })
-        .child(flame(11.0, color))
-        .child(label(n.to_string(), 11, color).s(|s| s.weight(700).tabular().line_height(1.0)))
+        .child(flame(11.0, flame_color))
+        .child(label(n.to_string(), 11, number).s(|s| s.weight(700).tabular().line_height(1.0)))
 }
 
 fn row_style(s: Style) -> Style {
