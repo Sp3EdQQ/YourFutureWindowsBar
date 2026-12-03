@@ -1,6 +1,6 @@
 [package]
 name = "windows-bar-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A dock with widgets that replaces the Windows 11 taskbar"
 repository = "https://github.com/Sp3EdQQ/YourFutureWindowsBar"
