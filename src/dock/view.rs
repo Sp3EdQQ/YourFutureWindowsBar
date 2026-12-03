@@ -6,8 +6,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use super::{
-    DOCK_UI, WIDGET_DRAG_PREFIX, drop_side, open_widget_menu, open_widget_settings, remove_widget, side_drop_props,
-    widget_drag, widget_drag_props,
+    DOCK_UI, WIDGET_DRAG_PREFIX, confirm_remove_widget, drop_side, open_widget_menu, open_widget_settings,
+    side_drop_props, widget_drag, widget_drag_props,
 };
 use crate::config::{self, DockMode, WidgetInstance, WidgetPlace};
 use crate::menu::fluent_glyph;
@@ -125,30 +125,46 @@ fn report_size(bar: Bar) {
     }
 }
 
+/// An edit badge's disc, and the square around it that takes the click (WCAG 2.5.8: 24 px).
+const BADGE: f32 = 18.0;
+const BADGE_TARGET: f32 = 24.0;
+
 fn edit_badge(background: &str, hover: &str, on_click: impl Fn() + 'static, child: El) -> El {
-    pressable()
-        .on_click(on_click)
+    let disc = view()
         .s(|s| {
-            s.pointer_auto()
-                .w(18)
-                .h(18)
-                .radius(9)
+            s.w(BADGE)
+                .h(BADGE)
+                .radius(BADGE / 2.0)
                 .bg(background)
                 .border_width(1)
                 .border_color("rgba(var(--ink),0.18)")
                 .align(Align::Center)
                 .justify(Justify::Center)
-                .cursor(crate::ui::Cursor::Pointer)
                 .shadow(crate::ui::controls::shadow(0.0, 1.0, 3.0, "#0008"))
-                .hover(StateStyle::new().transform(Transform::scale(1.12)).bg(hover))
+                .group_hover(StateStyle::new().transform(Transform::scale(1.12)).bg(hover))
         })
-        .child(child)
+        .child(child);
+    pressable()
+        .on_click(on_click)
+        .s(|s| {
+            s.pointer_auto()
+                .w(BADGE_TARGET)
+                .h(BADGE_TARGET)
+                .shrink(0)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .cursor(crate::ui::Cursor::Pointer)
+                .group()
+        })
+        .child(disc)
 }
 
 /// Edit-mode controls: one small bar centred on the widget's edge facing away from the screen edge.
-fn edit_badges(on_remove: impl Fn() + 'static, on_settings: Option<Rc<dyn Fn()>>) -> El {
+/// The remove badge asks first (`confirm_remove_widget`).
+fn edit_badges(id: &str, on_settings: Option<Rc<dyn Fn()>>) -> El {
     let bar = RENDERING.with(Cell::get);
-    let out = -with_bar(bar, |b| b.badge_out);
+    // `badge_out` is how far the disc may stick out; its click square reaches past it by the rest.
+    let out = -(with_bar(bar, |b| b.badge_out) + (BADGE_TARGET - BADGE) / 2.0);
     let edge = bar_edge(bar);
     let vertical = dock_vertical();
     let bar = view().s(|s| {
@@ -160,19 +176,26 @@ fn edit_badges(on_remove: impl Fn() + 'static, on_settings: Option<Rc<dyn Fn()>>
             Edge::Right => s.left(out).top(0).bottom(0),
         };
         // The strip spans the widget; only the buttons take the pointer, the rest drags as before.
+        // The click squares touch: the discs keep the 6 px between them.
         s.direction(if vertical { Dir::Column } else { Dir::Row })
             .align(Align::Center)
             .justify(Justify::Center)
-            .gap(6)
+            .gap(0)
             .z(10)
             .pointer_none()
     });
-    let remove = edit_badge(
-        ui::DANGER,
-        ui::DANGER,
-        on_remove,
-        view().s(|s| s.w(8).h(2).radius(1).bg("#fff")),
-    );
+    // Named: the question it asks opens on its bar, and a second press on it puts it away.
+    let anchor = format!("remove-badge:{id}");
+    let remove = {
+        let (id, asker) = (id.to_string(), anchor.clone());
+        edit_badge(
+            ui::DANGER,
+            ui::DANGER,
+            move || confirm_remove_widget(&id, Some(&asker)),
+            view().s(|s| s.w(8).h(2).radius(1).bg("#fff")),
+        )
+        .id(anchor)
+    };
     let bar = bar.child(remove);
     match on_settings {
         Some(f) => bar.child(edit_badge(
@@ -277,14 +300,13 @@ fn widget_slot(instance: &WidgetInstance, editing: bool) -> El {
         slot = slot.child(bar);
     }
     if editing {
-        let id = instance.id.clone();
         let settings: Option<Rc<dyn Fn()>> = if widget.def.settings.is_empty() {
             None
         } else {
             let id = instance.id.clone();
             Some(Rc::new(move || open_widget_settings(&id)))
         };
-        slot = slot.child(edit_badges(move || remove_widget(&id), settings));
+        slot = slot.child(edit_badges(&instance.id, settings));
     }
     slot
 }
