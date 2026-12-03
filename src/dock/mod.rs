@@ -8,8 +8,10 @@ pub mod view;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use serde_json::Value;
+
 use crate::config::{self, WidgetInstance, WidgetPlace};
-use crate::menu::{Menu, MenuItem, glyph, show_dock_menu};
+use crate::menu::{Menu, MenuItem, glyph, show_dock_menu, toggle_dock_menu};
 use crate::ui::El;
 use crate::ui::store::Store;
 use crate::widgets::host::{Mounted, prune_widgets};
@@ -335,6 +337,88 @@ pub fn remove_widget(id: &str) {
     config::save_config();
 }
 
+/// What widgets keep in their config besides settings, by key, as the remove confirmation names it
+/// (the to-do list's, the notes', the Apps widget's).
+const WIDGET_DATA: [(&str, &str); 5] = [
+    ("tasks", "zadania"),
+    ("routines", "rutyny z seriami"),
+    ("notes", "notatki"),
+    ("dockPins", "przypięte aplikacje"),
+    ("groups", "grupy aplikacji"),
+];
+
+/// A config value that holds nothing: what a key the widget starts without amounts to.
+fn holds_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+    }
+}
+
+/// The remove confirmation's subtitle: what goes with the widget. Its data by name, then its
+/// settings when they differ from a new widget's.
+fn removal_loss(instance: &WidgetInstance) -> String {
+    let defaults = get_widget(&instance.kind)
+        .map(|d| (d.default_config)())
+        .unwrap_or_default();
+    let mut lost: Vec<&str> = WIDGET_DATA
+        .iter()
+        .filter(|(key, _)| {
+            instance
+                .config
+                .get(*key)
+                .is_some_and(|v| !holds_nothing(v) && defaults.get(*key) != Some(v))
+        })
+        .map(|(_, name)| *name)
+        .collect();
+    let settings = instance.config.iter().any(|(key, v)| {
+        !WIDGET_DATA.iter().any(|(k, _)| k == key) && defaults.get(key).map_or(!holds_nothing(v), |d| d != v)
+    });
+    if settings {
+        lost.push("ustawienia");
+    }
+    match lost.split_last() {
+        None => "Nic nie przepadnie: możesz go potem dodać ponownie.".to_string(),
+        Some((last, [])) => format!("Jego {last} przepadną."),
+        Some((last, rest)) => format!("Jego {} i {last} przepadną.", rest.join(", ")),
+    }
+}
+
+/// The question asked before widget `id` goes: only its "Usuń widżet" removes it.
+pub fn remove_question(id: &str) -> Option<Menu> {
+    let instance = config::get(|c| c.widgets.iter().find(|w| w.id == id).cloned())?;
+    let name = get_widget(&instance.kind).map_or_else(|| instance.kind.clone(), |d| d.name.to_string());
+    let remove = {
+        let id = id.to_string();
+        MenuItem::new("Usuń widżet", move || remove_widget(&id))
+            .icon("x")
+            .danger()
+    };
+    Some(Menu {
+        title: format!("Usunąć widżet „{name}”?"),
+        subtitle: removal_loss(&instance),
+        sections: vec![vec![remove, MenuItem::new("Anuluj", || {})]],
+        id: Some(format!("remove-widget:{id}")),
+        ..Default::default()
+    })
+}
+
+/// Asks before removing widget `id`, since its settings and saved data go with it. `anchor`: the
+/// dock node that asked (the edit badge), so a second press on it puts the question away.
+pub fn confirm_remove_widget(id: &str, anchor: Option<&str>) {
+    let Some(menu) = remove_question(id) else {
+        return;
+    };
+    match anchor {
+        Some(anchor) => toggle_dock_menu(menu, anchor, true),
+        None => show_dock_menu(menu),
+    }
+}
+
 /// The index of the next widget in `id`'s own row or bar, `delta` (-1 or 1) away.
 fn neighbour(c: &config::DockConfig, id: &str, delta: i32) -> Option<(usize, usize)> {
     let index = c.widgets.iter().position(|w| w.id == id)?;
@@ -481,7 +565,8 @@ pub fn open_widget_menu(widget: &Mounted) {
     };
     let remove = {
         let id = id.clone();
-        MenuItem::new("Usuń z docka", move || remove_widget(&id))
+        // Asks first: the menu turns into the question.
+        MenuItem::new("Usuń z docka…", move || confirm_remove_widget(&id, None))
             .icon("x")
             .danger()
     };
