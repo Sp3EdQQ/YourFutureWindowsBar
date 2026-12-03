@@ -25,6 +25,11 @@ A session started by another session with a brief is a **worker**.
   (`git diff master...refs/heads/<branch>`) and confirm it builds before telling the user it is
   done, in a few lines.
 - Merge a worker's branch into `master` only when the user says so. Push only when asked.
+- A finished worker must not stay in the sidebar. As soon as its branch is merged into `master`
+  (or the user drops its work), archive its session with `archive_session`. The app may leave
+  its worktree folder behind (detached, with a few GB in `target\`). If
+  `git -C <worktree> status --short` is empty, remove it with `git worktree remove --force <path>`.
+  Its branch stays in git.
 - Deploy to the live dock (below) only from this session, on `master`, after the merge.
 
 ### Worker (a session started with a brief)
@@ -33,6 +38,7 @@ A session started by another session with a brief is a **worker**.
   say so in your report instead.
 - Use subagents (Explore, Plan, a reviewer) for searching and checking. Don't start sessions.
 - Commit on your own branch. Don't push, merge, deploy, or touch `dist\` or the running dock.
+- Don't archive yourself: the orchestrator archives you once your branch is merged.
 - Before reporting, make sure `cargo build` passes; for UI changes, also check with the
   offscreen capture below. Report what changed, your branch, and what you did not verify.
 - Each worktree has its own `target\`, so the first build there compiles everything.
