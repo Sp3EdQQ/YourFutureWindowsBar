@@ -12,7 +12,7 @@ fn tone(v: u32) -> &'static str {
     if v >= 85 {
         ui::DANGER
     } else if v >= 65 {
-        "#ff9f0a"
+        ui::ORANGE
     } else {
         ui::GREEN
     }

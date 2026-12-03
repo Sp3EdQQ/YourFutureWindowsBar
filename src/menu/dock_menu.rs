@@ -287,7 +287,7 @@ fn run_then_close(f: &dyn Fn()) {
 }
 
 fn menu_row(item: &MenuItem) -> El {
-    let color = if item.danger { "#ff6961" } else { ui::TEXT };
+    let color = if item.danger { ui::DANGER } else { ui::TEXT };
     if let Some(trailing) = &item.trailing {
         // The jump list's pin button: beside the row, not inside it, so its click is its own.
         let mut plain = item.clone();
@@ -310,7 +310,7 @@ fn menu_row(item: &MenuItem) -> El {
                             .hover(StateStyle::new().bg("rgba(var(--ink),0.08)"))
                             .active(StateStyle::new().bg("rgba(var(--ink),0.12)"))
                     })
-                    .child(glyph_box(code, 14.0, "#c7c7cc")),
+                    .child(glyph_box(code, 14.0, ui::MUTED)),
             );
     }
     let select = item.on_select.clone();
@@ -319,7 +319,7 @@ fn menu_row(item: &MenuItem) -> El {
         el = el.on_context_menu(move |_| run_then_close(&*f));
     }
     let hover = if item.danger {
-        "rgba(255,105,97,0.14)"
+        "rgba(var(--bad),0.14)"
     } else {
         "rgba(var(--ink),0.08)"
     };
@@ -334,7 +334,7 @@ fn menu_row(item: &MenuItem) -> El {
             .hover(StateStyle::new().bg(hover))
             .active(StateStyle::new().bg("rgba(var(--ink),0.12)"))
     })
-    .child(item_icon(item, if item.danger { color } else { "#c7c7cc" }, 16.0))
+    .child(item_icon(item, if item.danger { color } else { ui::MUTED }, 16.0))
     .child(label(item.label.clone(), 13, color).s(|s| s.flex(1).nowrap().ellipsis().clip()))
 }
 
@@ -386,7 +386,7 @@ fn grid_cell(item: &MenuItem, index: usize, g: Grid) -> El {
                     .transform(Transform::scale(0.94)),
             )
     })
-    .child(item_icon(item, "#c7c7cc", g.icon))
+    .child(item_icon(item, ui::MUTED, g.icon))
 }
 
 fn grid_panel(spec: &Menu) -> El {

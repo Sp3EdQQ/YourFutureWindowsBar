@@ -25,7 +25,7 @@ use crate::ui::{Align, Easing, El, Fit, Justify, Length, Prop, Sides, TextAlign,
 use crate::widgets::ui::{Tile, compact_view, meter, sparkline};
 use crate::widgets::{Category, Ctx, Definition, Meta, define};
 
-pub const AMBER: &str = "#ff9f0a";
+pub const AMBER: &str = ui::ORANGE;
 
 /// Load colour: green, amber from 65 %, red from 85 % (as the "CPU i RAM" tile).
 pub fn load_tone(v: f64) -> &'static str {

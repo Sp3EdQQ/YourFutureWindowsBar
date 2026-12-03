@@ -42,7 +42,7 @@ const ADD_ID: &str = "todo-add";
 const EDIT_ID: &str = "todo-edit";
 const MENU_W: f32 = 220.0;
 /// A streak's flame.
-const FLAME: &str = "#ff9f0a";
+const FLAME: &str = ui::ORANGE;
 
 // Segoe Fluent Icons.
 const G_ADD: u32 = 0xe710;
@@ -385,9 +385,10 @@ fn flame(size: f32, color: &str) -> El {
     .s(|s| s.shrink(0))
 }
 
-/// A routine's streak: lit once today is done, grey while today is still to do.
+/// A routine's streak: lit once today is done (an amber flame, the number in the text colour),
+/// grey while today is still to do.
 fn streak_badge(n: u32, lit: bool) -> El {
-    let color = if lit { FLAME } else { ui::MUTED };
+    let (flame_color, number) = if lit { (FLAME, ui::TEXT) } else { (ui::MUTED, ui::MUTED) };
     row()
         .s(move |s| {
             s.shrink(0)
@@ -397,14 +398,15 @@ fn streak_badge(n: u32, lit: bool) -> El {
                 .padding((0.0, 7.0))
                 .radius(10)
                 .bg(if lit {
-                    "rgba(255,159,10,0.16)"
+                    // A faint amber wash: the number on it keeps 4.5:1 in light and dark.
+                    "rgba(var(--warn),0.1)"
                 } else {
                     "rgba(var(--ink),0.06)"
                 })
                 .transition(Prop::Background, 200.0, Easing::EaseOut)
         })
-        .child(flame(11.0, color))
-        .child(label(n.to_string(), 11, color).s(|s| s.weight(700).tabular().line_height(1.0)))
+        .child(flame(11.0, flame_color))
+        .child(label(n.to_string(), 11, number).s(|s| s.weight(700).tabular().line_height(1.0)))
 }
 
 fn row_style(s: Style) -> Style {
@@ -535,9 +537,9 @@ fn all_done_banner(routines: bool) -> El {
                 .padding((10.0, 12.0))
                 .margin(Sides::all(0.0).bottom(2.0))
                 .radius(10)
-                .bg("rgba(48,209,88,0.12)")
+                .bg("rgba(var(--good),0.12)")
                 .border_width(1)
-                .border_color("rgba(48,209,88,0.28)")
+                .border_color("rgba(var(--good),0.28)")
                 .transition(Prop::Opacity, 200.0, Easing::EaseOut)
                 .transition(Prop::Transform, 280.0, Easing::EaseOut)
         })

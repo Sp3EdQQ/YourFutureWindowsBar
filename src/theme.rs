@@ -193,13 +193,37 @@ pub mod ui {
     pub const TEXT: &str = "var(--text)";
     pub const MUTED: &str = "var(--muted)";
     pub const FAINT: &str = "var(--faint)";
-    pub const GREEN: &str = "#30d158";
-    pub const RED: &str = "#ff3b1f";
+    // Status colours: the theme makes each one readable on the bar and the menus, light or dark
+    // (`theme_packs::inks`).
+    /// Good, done, up.
+    pub const GREEN: &str = "var(--good)";
+    /// Errors, alerts, destructive actions, down. White on it keeps 3:1.
+    pub const DANGER: &str = "var(--bad)";
+    /// The same red as `DANGER`: one red for one meaning.
+    pub const RED: &str = DANGER;
     /// The theme's accent (Windows' blue in the default theme).
     pub const BLUE: &str = "var(--accent)";
-    pub const ORANGE: &str = "#d97757";
+    /// A warning, between `GREEN` and `DANGER`.
+    pub const ORANGE: &str = "var(--warn)";
     pub const TRACK: &str = "var(--track)";
-    pub const DANGER: &str = "#ff453a";
+}
+
+/// The bar's material: the user's, solid while Windows' high-contrast mode is on.
+fn dock_material() -> Material {
+    if crate::theme_packs::system_contrast() {
+        Material::Solid
+    } else {
+        config::get(|c| c.dock_material)
+    }
+}
+
+/// The bar's opacity: the user's `opacity`, full while Windows' high-contrast mode is on.
+fn dock_opacity(opacity: f64) -> f64 {
+    if crate::theme_packs::system_contrast() {
+        1.0
+    } else {
+        opacity
+    }
 }
 
 /// The bar's flat fill in `palette`'s colours: its dock colour at the glass's mean alpha (Glass)
@@ -215,36 +239,46 @@ fn bar_fill(palette: &Palette, material: Material, opacity: f64) -> Option<Color
     }
 }
 
-/// The bar background at the user's opacity (the theme's #0c0c0e).
-pub fn dock_background(opacity: f64) -> String {
-    let a = opacity.clamp(0.2, 1.0) as f32;
-    let palette = crate::theme_packs::active();
-    let (top, bottom) = palette.glass;
+/// The bar's colours as `palette` draws them at `opacity` (the user's), top to bottom, each at its
+/// alpha: the glass's gradient, or one flat fill (`bar_fill`), or nothing without a surface.
+pub fn dock_layers(palette: &Palette, opacity: f64) -> Vec<Color> {
+    let (material, opacity) = (dock_material(), dock_opacity(opacity));
     let stops = &palette.dock;
-    let css = crate::theme_packs::css;
-    let (material, gradient) = config::get(|c| (c.dock_material, c.dock_gradient));
     match material {
         // opentaskbar's glass: the theme's colours from 63% at the top to 69% at the bottom
         // (the default theme's #2B313E over #1B2029).
-        Material::Glass if gradient && stops.len() >= 2 => {
-            let n = stops.len() - 1;
-            let parts: Vec<String> = stops
+        Material::Glass if config::get(|c| c.dock_gradient) && stops.len() >= 2 => {
+            let a = opacity.clamp(0.2, 1.0) as f32;
+            let (top, bottom) = palette.glass;
+            let n = (stops.len() - 1) as f32;
+            stops
                 .iter()
                 .enumerate()
-                .map(|(i, c)| {
-                    let t = i as f32 / n as f32;
-                    format!(
-                        "{} {}%",
-                        css(c.with_alpha((top + (bottom - top) * t) * a)),
-                        (t * 100.0).round()
-                    )
-                })
-                .collect();
-            format!("linear-gradient(to bottom, {})", parts.join(", "))
+                .map(|(i, c)| c.with_alpha((top + (bottom - top) * i as f32 / n) * a))
+                .collect()
         }
         // Flat glass (the default, or a theme with one dock colour) and the solid fill: the
         // theme's dock colour, glass at the gradient's mean alpha.
-        _ => bar_fill(&palette, material, opacity).map_or_else(|| "rgba(0,0,0,0)".to_string(), css),
+        _ => bar_fill(palette, material, opacity).into_iter().collect(),
+    }
+}
+
+/// The bar background at the user's opacity (the theme's #0c0c0e).
+pub fn dock_background(opacity: f64) -> String {
+    let layers = dock_layers(&crate::theme_packs::active(), opacity);
+    let css = crate::theme_packs::css;
+    match layers.as_slice() {
+        [] => "rgba(0,0,0,0)".to_string(),
+        [one] => css(*one),
+        many => {
+            let n = (many.len() - 1) as f32;
+            let parts: Vec<String> = many
+                .iter()
+                .enumerate()
+                .map(|(i, c)| format!("{} {}%", css(*c), (i as f32 / n * 100.0).round()))
+                .collect();
+            format!("linear-gradient(to bottom, {})", parts.join(", "))
+        }
     }
 }
 
@@ -263,7 +297,11 @@ pub fn follow_font() {
 /// The bar's 1 px rim: a light edge on glass, a faint one on a solid fill, none without a surface.
 pub fn dock_rim() -> Option<String> {
     let rim = crate::theme_packs::active().rim;
-    match config::get(|c| c.dock_material) {
+    if crate::theme_packs::system_contrast() {
+        // Windows' high-contrast mode outlines the bar in its text colour.
+        return Some(crate::theme_packs::css(rim));
+    }
+    match dock_material() {
         Material::Glass => Some(crate::theme_packs::css(rim)),
         Material::Solid => Some(crate::theme_packs::css(rim.with_alpha(rim.a * 0.5))),
         Material::None => None,
@@ -273,7 +311,7 @@ pub fn dock_rim() -> Option<String> {
 /// The glass sheen: light along the top edge, gone by the middle of the bar. Only with the
 /// gradient on (`dock_gradient`): flat glass has none.
 pub fn dock_sheen() -> Option<String> {
-    if !config::get(|c| c.dock_material == Material::Glass && c.dock_gradient) {
+    if dock_material() != Material::Glass || !config::get(|c| c.dock_gradient) {
         return None;
     }
     let stops = crate::theme_packs::active().sheen;
@@ -301,10 +339,10 @@ pub fn dock_sheen() -> Option<String> {
 
 /// The menus' colour in `palette`: the bar's flat fill when the bar has a surface (flat even
 /// with the gradient on), else the theme's popup surface (#252B37 at 97%); opaque when
-/// `menu_material` is Solid.
+/// `menu_material` is Solid, and while Windows' high-contrast mode is on (the bar is solid then).
 pub fn menu_color(palette: &Palette) -> Color {
-    let (dock, menu, opacity) = config::get(|c| (c.dock_material, c.menu_material, c.opacity));
-    let fill = bar_fill(palette, dock, opacity).unwrap_or(palette.popup);
+    let (menu, opacity) = config::get(|c| (c.menu_material, c.opacity));
+    let fill = bar_fill(palette, dock_material(), dock_opacity(opacity)).unwrap_or(palette.popup);
     match menu {
         Material::Solid => fill.with_alpha(1.0),
         _ => fill,
@@ -326,9 +364,54 @@ pub fn settings_background() -> String {
     crate::theme_packs::css(crate::theme_packs::active().settings.with_alpha(0.74))
 }
 
+/// WM_SETTINGCHANGE's action when Windows' high-contrast mode is turned on or off, or its colours
+/// change (SPI_SETHIGHCONTRAST).
+const SPI_SETHIGHCONTRAST: u32 = 0x0043;
+
+/// Windows' high-contrast colours while that mode is on (Settings > Accessibility > Contrast
+/// themes), None while it is off.
+fn read_system_contrast() -> Option<crate::theme_packs::SystemContrast> {
+    use windows::Win32::Graphics::Gdi::{
+        COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, SYS_COLOR_INDEX,
+    };
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut hc = HIGHCONTRASTW {
+        cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some(&mut hc as *mut HIGHCONTRASTW as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    if !hc.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return None;
+    }
+    // A COLORREF is 0x00BBGGRR.
+    let sys = |index: SYS_COLOR_INDEX| {
+        let v = unsafe { GetSysColor(index) };
+        Color::rgba8(v as u8, (v >> 8) as u8, (v >> 16) as u8, 1.0)
+    };
+    Some(crate::theme_packs::SystemContrast {
+        window: sys(COLOR_WINDOW),
+        text: sys(COLOR_WINDOWTEXT),
+        highlight: sys(COLOR_HIGHLIGHT),
+        gray: sys(COLOR_GRAYTEXT),
+    })
+}
+
 /// Sets the interface font and the colour theme from the settings now and whenever they change.
+/// While Windows' high-contrast mode is on, the bar takes its colours instead, drawn solid.
 pub fn follow_look() {
     fn apply() {
+        crate::theme_packs::set_system_contrast(read_system_contrast());
         let light = match config::get(|c| c.theme_mode) {
             config::ThemeMode::Dark => false,
             config::ThemeMode::Light => true,
@@ -339,10 +422,11 @@ pub fn follow_look() {
     }
     apply();
     std::mem::forget(config::on_config_changed(apply));
-    // Windows switched between light and dark (Settings > Personalization > Colors).
+    // Windows switched between light and dark (Settings > Personalization > Colors), or turned
+    // its high-contrast mode on or off.
     std::mem::forget(crate::native::shell_events::on_shell_event(|e| {
-        if let crate::native::shell_events::ShellEvent::Setting { area, .. } = e
-            && area == "ImmersiveColorSet"
+        if let crate::native::shell_events::ShellEvent::Setting { action, area } = e
+            && (area == "ImmersiveColorSet" || *action == SPI_SETHIGHCONTRAST)
         {
             apply();
         }

@@ -24,6 +24,9 @@ use crate::ui::{Align, El, Justify, Sides, Style, column, row, svg, text, view};
 use crate::widgets::ui::{Tile, compact_view, day_mark};
 use crate::widgets::{Category, Ctx, Definition, Meta, Setting, define};
 
+/// The analog face's second hand and its centre: terracotta, a decoration, the same on every theme.
+const SECOND_HAND: &str = "#d97757";
+
 // ---------------------------------------------------------------- shared
 
 /// The moment the face shows, moved on the shared clock at each boundary of `unit` (the coarsest
@@ -215,12 +218,12 @@ fn analog_face(size: f32, ms: f64, utc: bool, seconds: bool, quarters: bool) -> 
         let (tx, ty) = at(second + 180.0, r * 0.18);
         face = face.shape(
             line(tx, ty, sx, sy)
-                .stroke(ui::ORANGE)
+                .stroke(SECOND_HAND)
                 .stroke_width(1.0)
                 .cap(LineCap::Round),
         );
     }
-    face = face.shape(circle(c, c, (size * 0.05).max(1.4)).fill(if seconds { ui::ORANGE } else { ui::TEXT }));
+    face = face.shape(circle(c, c, (size * 0.05).max(1.4)).fill(if seconds { SECOND_HAND } else { ui::TEXT }));
     svg(face, size, size)
 }
 
@@ -503,7 +506,7 @@ fn segment_color(name: &str) -> &'static str {
     match name {
         "red" => ui::DANGER,
         "blue" => ui::BLUE,
-        "orange" => "#ff9f0a",
+        "orange" => ui::ORANGE,
         _ => ui::GREEN,
     }
 }
@@ -879,7 +882,7 @@ fn day_definition() -> Definition {
                     row()
                         .s(|s| {
                             s.h(band as f32)
-                                .bg(ui::RED)
+                                .bg(ui::DANGER)
                                 .align(Align::Center)
                                 .justify(Justify::Center)
                         })
