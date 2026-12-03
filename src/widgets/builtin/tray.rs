@@ -14,8 +14,8 @@ use crate::config;
 use crate::menu::drag_ghost::{drag_ghost_ready, end_drag_ghost_soon, move_drag_ghost, start_drag_ghost};
 use crate::menu::hover_tip::{TipSource, hover_tip_at, with_hover_tip};
 use crate::menu::{
-    Menu, MenuDrag, MenuItem, activate_dock_menu, fluent_glyph, grid_cell_rect, hide_tip, hold_dock_menu, menu_open,
-    point_on_dock_menu, toggle_dock_menu, update_dock_menu,
+    Menu, MenuDrag, MenuItem, activate_dock_menu, fluent_glyph, grid_cell_rect, grid_icon_size, hide_tip,
+    hold_dock_menu, menu_open, point_on_dock_menu, toggle_dock_menu, update_dock_menu,
 };
 use crate::native::dock_window::{Area, DockWindow};
 use crate::native::tray_host::IconButton;
@@ -463,10 +463,10 @@ fn flyout_drag(icon: &TrayIcon, index: usize, zones: &[String]) -> Option<MenuDr
             end_tray_popup();
             settle();
             set_tray_drag(|d| d.key = i1.key.clone());
-            // Lifted from its cell: the copy starts exactly over it (grid icons are 20 px).
+            // Lifted from its cell: the copy starts exactly over it, at the size the flyout draws it.
             start_drag_ghost(
                 i1.image.as_ref().map(|i| i.0.clone()),
-                20.0,
+                grid_icon_size(OVERFLOW_MENU),
                 grid_cell_rect(OVERFLOW_MENU, index),
             );
         })),
@@ -503,9 +503,10 @@ fn flyout_drag(icon: &TrayIcon, index: usize, zones: &[String]) -> Option<MenuDr
     })
 }
 
-/// The same flyout as Windows: an icon grid that stays open while you click, so an app that opens
-/// on a double click gets both clicks. `zones`: the dock nodes of this tray (the arrow and the icon
-/// row) where an icon dragged out of it lands on the taskbar; none when icons cannot be moved.
+/// The same flyout as Windows: a grid of small icons that stays open while you click, so an app
+/// that opens on a double click gets both clicks. `zones`: the dock nodes of this tray (the arrow
+/// and the icon row) where an icon dragged out of it lands on the taskbar; none when icons cannot
+/// be moved. Every open and refresh of the flyout is built here, so it stays compact throughout.
 fn overflow_spec(icons: &[TrayIcon], zones: &[String]) -> Menu {
     let items = icons
         .iter()
@@ -544,6 +545,8 @@ fn overflow_spec(icons: &[TrayIcon], zones: &[String]) -> Menu {
         id: Some(OVERFLOW_MENU.into()),
         title: "Ukryte ikony".into(),
         grid: true,
+        // 16 px icons in 32 px cells, the size Windows' own hidden-icons flyout draws them at.
+        small_icons: true,
         sections: vec![items],
         ..Default::default()
     }
