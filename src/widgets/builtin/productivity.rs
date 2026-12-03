@@ -301,7 +301,7 @@ impl Phase {
     }
     fn color(self) -> &'static str {
         match self {
-            Phase::Focus => ui::RED,
+            Phase::Focus => ui::DANGER,
             Phase::Short => ui::GREEN,
             Phase::Long => ui::BLUE,
         }
@@ -770,7 +770,7 @@ fn timer() -> Definition {
                 .child(progress_ring(
                     if flashing { 1.0 } else { progress },
                     26f32.min(ui::tile::control() as f32),
-                    if flashing { "#ff9f0a" } else { ui::BLUE },
+                    if flashing { ui::ORANGE } else { ui::BLUE },
                     None,
                 ))
                 .child(stack(
@@ -1315,7 +1315,7 @@ fn todos() -> Definition {
                 }
             }
             if cheering {
-                tile = tile.background("rgba(48,209,88,0.2)");
+                tile = tile.background("rgba(var(--good),0.2)");
             }
             if let (Some((item, _)), false) = (next, preview) {
                 let (c, cheer) = (ctx.clone(), st.cheer.clone());
@@ -1726,7 +1726,7 @@ fn year_progress() -> Definition {
             let (w, hh) = (cols as f32 * cell, 7.0 * cell);
             let color = match ctx.get_str("color").as_str() {
                 "green" => ui::GREEN,
-                "orange" => "#ff9f0a",
+                "orange" => ui::ORANGE,
                 _ => ui::BLUE,
             };
             let mut dots = Svg::with_box([0.0, 0.0, w, hh]);

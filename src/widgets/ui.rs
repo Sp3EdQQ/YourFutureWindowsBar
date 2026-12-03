@@ -389,7 +389,7 @@ pub fn day_mark(now_ms: f64) -> El {
         .child(text(weekday).s(|s| {
             s.font_size(9)
                 .weight(700)
-                .fg(ui::RED)
+                .fg(ui::DANGER)
                 .line_height(1.1)
                 .text_transform(crate::ui::TextTransform::Upper)
         }))

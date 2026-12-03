@@ -811,7 +811,7 @@ fn custom_section(themes: &[Palette], current: &str) -> El {
                     row()
                         .key(format!("hint-{i}"))
                         .s(|s| s.gap(8).align(Align::Start))
-                        .child(icon("alert-circle", 14.0, "#ff9f0a", 2.0))
+                        .child(icon("alert-circle", 14.0, ui::ORANGE, 2.0))
                         .child(label(h, 12, ui::TEXT).s(|s| s.flex(1).min_w(0)))
                 })),
         );

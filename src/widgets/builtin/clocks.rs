@@ -503,7 +503,7 @@ fn segment_color(name: &str) -> &'static str {
     match name {
         "red" => ui::DANGER,
         "blue" => ui::BLUE,
-        "orange" => "#ff9f0a",
+        "orange" => ui::ORANGE,
         _ => ui::GREEN,
     }
 }
@@ -879,7 +879,7 @@ fn day_definition() -> Definition {
                     row()
                         .s(|s| {
                             s.h(band as f32)
-                                .bg(ui::RED)
+                                .bg(ui::DANGER)
                                 .align(Align::Center)
                                 .justify(Justify::Center)
                         })

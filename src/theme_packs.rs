@@ -578,20 +578,31 @@ pub fn contrast(a: Color, b: Color) -> f32 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// White or black, whichever stands out more from `bg`: where text on it is pushed to read.
+fn away_from(bg: Color) -> Color {
+    if contrast(Color::WHITE, bg) >= contrast(Color::BLACK, bg) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    }
+}
+
+/// The lowest contrast `fg` has against any of `backgrounds`.
+fn least_contrast(fg: Color, backgrounds: &[Color]) -> f32 {
+    backgrounds
+        .iter()
+        .map(|b| contrast(fg, *b))
+        .fold(f32::INFINITY, f32::min)
+}
+
 /// `fg`, or the nearest step from it towards white or black (whichever stands out more from the
 /// first background) that reaches `min` against every background.
 fn readable(fg: Color, backgrounds: &[Color], min: f32) -> Color {
-    let enough = |c: Color| backgrounds.iter().all(|b| contrast(c, *b) >= min);
+    let enough = |c: Color| least_contrast(c, backgrounds) >= min;
     if enough(fg) {
         return fg;
     }
-    let bg = backgrounds[0];
-    let white = Color::WHITE;
-    let target = if contrast(white, bg) >= contrast(Color::BLACK, bg) {
-        white
-    } else {
-        Color::BLACK
-    };
+    let target = away_from(backgrounds[0]);
     (1..=20)
         .map(|i| mix(fg, target, i as f32 / 20.0))
         .find(|c| enough(*c))
@@ -683,6 +694,142 @@ pub fn derive(id: &'static str, name: String, s: &Seeds, strong: bool, glass: Op
 fn built_in(b: &BuiltIn, light: bool) -> Palette {
     let tones = if light { &b.light } else { &b.dark };
     derive(b.id, b.name.into(), &seeds_of(tones, light), b.strong, b.glass)
+}
+
+/// Windows' colours while its high-contrast mode is on (Settings > Accessibility > Contrast
+/// themes): the window, its text, the highlight and the grey of disabled text.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemContrast {
+    pub window: Color,
+    pub text: Color,
+    pub highlight: Color,
+    pub gray: Color,
+}
+
+/// The "Wysoki kontrast" theme in Windows' high-contrast colours, drawn solid (`glass` 1): its
+/// text and secondary text in the window text, as Windows draws them, faint text in the grey,
+/// outlines in the text and the accent in the highlight. The dock puts white on its accent, so
+/// a light highlight (Aquatic's cyan, Night sky's lilac) is darkened until white on it keeps 3:1,
+/// still standing out 3:1 from the window; the theme's own accent if no shade of it does.
+pub fn system_contrast_palette(c: &SystemContrast) -> Palette {
+    let b = BUILT_IN.iter().find(|b| b.id == "kontrast").unwrap_or(&BUILT_IN[0]);
+    let window = c.window.with_alpha(1.0);
+    let text = c.text.with_alpha(1.0);
+    let light = luminance(window) > luminance(text);
+    let accent = (0..=20)
+        .map(|i| mix(c.highlight, Color::BLACK, i as f32 / 20.0))
+        .find(|a| contrast(Color::WHITE, *a) >= 3.0 && contrast(*a, window) >= 3.0)
+        .unwrap_or_else(|| rgb(if light { b.light.accent } else { b.dark.accent }));
+    let seeds = Seeds {
+        light,
+        accent,
+        text,
+        dock: window,
+        dock_top: Some(window),
+        surface: window,
+    };
+    let mut p = derive(b.id, b.name.into(), &seeds, true, Some((1.0, 1.0)));
+    p.muted = p.text;
+    p.faint = readable(c.gray.with_alpha(1.0), &[window], 3.0);
+    p.rim = p.text;
+    p.settings = window;
+    p
+}
+
+/// The status colours' hues, as they read on a dark surface: green for good, amber for a warning,
+/// red for errors, alerts and destructive actions. `inks` darkens or lightens them for the theme.
+const GOOD: u32 = 0x30d158;
+const WARN: u32 = 0xff9f0a;
+const BAD: u32 = 0xff453a;
+
+/// The colours text and status are drawn in: `var(--text)`, `--muted`, `--faint`, `--good`,
+/// `--warn` and `--bad`, each made readable where the theme puts it (`inks`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Inks {
+    pub text: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub good: Color,
+    pub warn: Color,
+    pub bad: Color,
+}
+
+/// `c` drawn at its own alpha over `under` (taken as opaque).
+fn over(c: Color, under: Color) -> Color {
+    mix(under, c.with_alpha(1.0), c.a)
+}
+
+/// The theme's inks for a bar drawn as `bar` (its colours top to bottom, each at the alpha it is
+/// drawn with, empty without a surface of its own: `theme::dock_layers`) and menus drawn in
+/// `menu` (`theme::menu_color`: the bar's flat fill, or the popup colour without a bar surface).
+/// The opaque popup colour (`var(--surface)`: lists, fields, the system flyout) counts too.
+///
+/// The glass of the bar and the menus lets the wallpaper through, and the wallpaper can be
+/// anything. So text, secondary text and faint text read (4.5, 4.5 and 3:1) on them over a
+/// black and over a white wallpaper, as far as any colour can: dark glass over a white wallpaper
+/// can leave no colour enough contrast, and then they go as far as white (or black) does.
+/// Secondary text is never brighter than the text, nor faint text than secondary text.
+///
+/// The status colours keep their hue. They read (4.5:1) on the bar's and the menus' own
+/// colours, and under a light bar also over a black wallpaper, which only darkens them; under a
+/// dark bar a white wallpaper would turn them white, so that one is left out. They move at most
+/// 70 % of the way to black or white, and white on the red keeps 3:1, as badges and buttons put
+/// white on it.
+pub fn inks(p: &Palette, bar: &[Color], menu: Color) -> Inks {
+    let surface = p.popup.with_alpha(1.0);
+    // Text drawn with an alpha of its own (a pack's faint text) as it shows on the popup colour.
+    let solid = |c: Color| over(c, surface);
+    let layers: Vec<Color> = bar.iter().copied().chain([menu]).collect();
+    let mut opaque = vec![surface];
+    opaque.extend(layers.iter().map(|c| c.with_alpha(1.0)));
+    let mut all = opaque.clone();
+    all.extend(
+        layers
+            .iter()
+            .flat_map(|c| [over(*c, Color::BLACK), over(*c, Color::WHITE)]),
+    );
+    let stands_out = |c: Color| contrast(c, surface);
+    let text = readable(solid(p.text), &all, 4.5);
+    let muted = readable(solid(p.muted), &all, 4.5);
+    let muted = if stands_out(muted) > stands_out(text) {
+        text
+    } else {
+        muted
+    };
+    let faint = readable(solid(p.faint), &all, 3.0);
+    let faint = if stands_out(faint) > stands_out(muted) {
+        muted
+    } else {
+        faint
+    };
+
+    let target = away_from(surface);
+    let status_on: &[Color] = if target == Color::BLACK { &all } else { &opaque };
+    let status = |hue: u32, keep: &dyn Fn(Color) -> bool| {
+        let steps: Vec<Color> = (0..=14)
+            .map(|i| mix(rgb(hue), target, i as f32 / 20.0))
+            .filter(|c| keep(*c))
+            .collect();
+        steps
+            .iter()
+            .find(|c| least_contrast(**c, status_on) >= 4.5)
+            .or_else(|| steps.iter().find(|c| least_contrast(**c, &opaque) >= 4.5))
+            .or_else(|| {
+                steps
+                    .iter()
+                    .max_by(|a, b| least_contrast(**a, &opaque).total_cmp(&least_contrast(**b, &opaque)))
+            })
+            .copied()
+            .unwrap_or(rgb(hue))
+    };
+    Inks {
+        text,
+        muted,
+        faint,
+        good: status(GOOD, &|_| true),
+        warn: status(WARN, &|_| true),
+        bad: status(BAD, &|c| contrast(Color::WHITE, c) >= 3.0),
+    }
 }
 
 /// `#rrggbb` (or `#rgb`, with or without the `#`).
@@ -893,6 +1040,20 @@ fn pack_palette(id: &'static str, theme_json: &str, pack_json: &str, light: bool
 
 thread_local! {
     static LIGHT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Windows' high-contrast colours while that mode is on (`set_system_contrast`).
+    static SYSTEM_CONTRAST: std::cell::Cell<Option<SystemContrast>> = const { std::cell::Cell::new(None) };
+    /// The inks last set as colour variables; None before the first `apply`.
+    static INKS: std::cell::Cell<Option<Inks>> = const { std::cell::Cell::new(None) };
+}
+
+/// Windows' high-contrast mode turned on (with its colours) or off; `apply` then follows it.
+pub fn set_system_contrast(colors: Option<SystemContrast>) {
+    SYSTEM_CONTRAST.with(|s| s.set(colors));
+}
+
+/// Whether Windows' high-contrast mode is on: the bar and menus are then drawn solid.
+pub fn system_contrast() -> bool {
+    SYSTEM_CONTRAST.with(std::cell::Cell::get).is_some()
 }
 
 /// Whether themes are in their light variant now.
@@ -923,30 +1084,50 @@ pub fn active() -> Palette {
 }
 
 /// Switches to the theme `id` (the default for an unknown one), light or dark, and repaints.
+/// While Windows' high-contrast mode is on, its colours win (`system_contrast_palette`).
 pub fn apply(id: &str, light: bool) {
     if LIGHT.with(|l| l.replace(light)) != light {
         // The user's themes are read for one mode.
         USER.with(|u| *u.borrow_mut() = None);
     }
-    let palette = all()
-        .into_iter()
-        .find(|p| p.id == id)
-        .unwrap_or_else(|| if light { light_palette() } else { default_palette() });
-    let icons = user_themes()
-        .into_iter()
-        .find(|u| u.palette.id == id)
-        .and_then(|u| u.icons);
+    let system = SYSTEM_CONTRAST.with(std::cell::Cell::get);
+    let palette = match &system {
+        Some(c) => system_contrast_palette(c),
+        None => all()
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| if light { light_palette() } else { default_palette() }),
+    };
+    let icons = if system.is_some() {
+        None
+    } else {
+        user_themes()
+            .into_iter()
+            .find(|u| u.palette.id == id)
+            .and_then(|u| u.icons)
+    };
     let icons_changed = ACTIVE_ICONS.with(|a| *a.borrow() != icons);
     if icons_changed {
         ACTIVE_ICONS.with(|a| *a.borrow_mut() = icons);
         crate::services::icons::clear_cache();
     }
-    if ACTIVE.with(|a| *a.borrow() == palette) && !icons_changed {
+    // The bar's material and opacity decide how much wallpaper shows through behind the text.
+    let opacity = crate::config::get(|c| c.opacity);
+    let inks = inks(
+        &palette,
+        &crate::theme::dock_layers(&palette, opacity),
+        crate::theme::menu_color(&palette),
+    );
+    if ACTIVE.with(|a| *a.borrow() == palette) && !icons_changed && INKS.with(std::cell::Cell::get) == Some(inks) {
         return;
     }
-    set_var("text", palette.text);
-    set_var("muted", palette.muted);
-    set_var("faint", palette.faint);
+    set_var("text", inks.text);
+    set_var("muted", inks.muted);
+    set_var("faint", inks.faint);
+    set_var("good", inks.good);
+    set_var("warn", inks.warn);
+    set_var("bad", inks.bad);
+    INKS.with(|i| i.set(Some(inks)));
     set_var("accent", palette.accent);
     set_var("ink", palette.ink);
     set_var("surface", palette.popup.with_alpha(1.0));
@@ -1043,7 +1224,131 @@ mod tests {
                 );
                 // Light themes are light, dark ones dark.
                 assert_eq!(luminance(surface) > 0.4, light, "{who}: surface");
+                assert_inks_read(&p, &who);
             }
+        }
+    }
+
+    /// The bar as `theme::dock_layers` draws `p` at full opacity, with the menus' colour
+    /// (`theme::menu_color`: the bar's flat fill): flat glass (the bottom colour at the glass's
+    /// mean alpha), opentaskbar's gradient, solid.
+    fn bars(p: &Palette) -> [(&'static str, Vec<Color>, Color); 3] {
+        let (top, bottom) = p.glass;
+        let last = *p.dock.last().unwrap();
+        let n = (p.dock.len() - 1).max(1) as f32;
+        let gradient = p
+            .dock
+            .iter()
+            .enumerate()
+            .map(|(i, c)| c.with_alpha(top + (bottom - top) * i as f32 / n))
+            .collect();
+        let flat = last.with_alpha((top + bottom) / 2.0);
+        [
+            ("flat glass", vec![flat], flat),
+            ("gradient", gradient, flat),
+            ("solid", vec![last], last),
+        ]
+    }
+
+    /// The inks (`inks`) read on the theme's menus and bar, and through the bar's glass over a
+    /// black and a white wallpaper.
+    fn assert_inks_read(p: &Palette, who: &str) {
+        let surface = p.popup.with_alpha(1.0);
+        let light = away_from(surface) == Color::BLACK;
+        for (what, bar, menu) in bars(p) {
+            let k = inks(p, &bar, menu);
+            let who = format!("{who}, {what}");
+            // The popup colour, the bar and the menus, and both over a black and a white wallpaper.
+            let layers: Vec<Color> = bar.iter().copied().chain([menu]).collect();
+            let mut opaque = vec![surface];
+            opaque.extend(layers.iter().map(|c| c.with_alpha(1.0)));
+            let mut all = opaque.clone();
+            all.extend(
+                layers
+                    .iter()
+                    .flat_map(|c| [over(*c, Color::BLACK), over(*c, Color::WHITE)]),
+            );
+            // Secondary text never stands out more than the text, nor faint text than secondary.
+            assert!(
+                contrast(k.muted, surface) <= contrast(k.text, surface),
+                "{who}: muted over text"
+            );
+            assert!(
+                contrast(k.faint, surface) <= contrast(k.muted, surface),
+                "{who}: faint over muted"
+            );
+            // Dark glass at 63 % over a white wallpaper leaves even white under 4.5:1: there the
+            // text goes as far as it can (checked above), and only flat glass and solid are held
+            // to the full contrast.
+            if what != "gradient" || light {
+                for (name, c, min) in [("text", k.text, 4.5), ("muted", k.muted, 4.5), ("faint", k.faint, 3.0)] {
+                    let least = least_contrast(c, &all);
+                    assert!(least >= min, "{who}: {name} through the glass {least:.2}");
+                }
+            }
+            // Status colours: on the menus and the bar's colours, and under a light bar over a
+            // black wallpaper too; white on the red keeps 3:1.
+            let status_on: &[Color] = if light { &all } else { &opaque };
+            for (name, c) in [("good", k.good), ("warn", k.warn)] {
+                let least = least_contrast(c, status_on);
+                assert!(least >= 4.5, "{who}: {name} {least:.2}");
+            }
+            let white = contrast(Color::WHITE, k.bad);
+            assert!(white >= 3.0, "{who}: white on bad {white:.2}");
+            // The red reaches 4.5:1, or goes as far as white on it allows (a little lighter and
+            // white would fall under 3:1).
+            let least = least_contrast(k.bad, status_on);
+            assert!(
+                least >= 4.5 || (least >= 4.0 && contrast(Color::WHITE, mix(k.bad, Color::WHITE, 0.1)) < 3.0),
+                "{who}: bad {least:.2}"
+            );
+        }
+    }
+
+    /// Windows' contrast themes (Aquatic, Desert, Dusk, Night sky) give a solid bar in their own
+    /// colours, every ink readable on it.
+    #[test]
+    fn system_contrast_themes_read() {
+        for (name, window, text, highlight, gray) in [
+            ("aquatic", 0x202020, 0xffffff, 0x8ee3f0, 0xa6a6a6),
+            ("desert", 0xfffaef, 0x3d3d3d, 0x903909, 0x676767),
+            ("dusk", 0x2d3236, 0xb6f6f0, 0xa1bfde, 0xa6a6a6),
+            ("night sky", 0x000000, 0xffffff, 0xd6b4fd, 0xa6a6a6),
+        ] {
+            let c = SystemContrast {
+                window: rgb(window),
+                text: rgb(text),
+                highlight: rgb(highlight),
+                gray: rgb(gray),
+            };
+            let p = system_contrast_palette(&c);
+            assert_eq!(p.id, "kontrast", "{name}");
+            assert_eq!(p.glass, (1.0, 1.0), "{name}");
+            assert_eq!(p.muted, p.text, "{name}: secondary text in the window text");
+            // The highlight, darkened only as far as white on it needs.
+            assert!(contrast(Color::WHITE, p.accent) >= 3.0, "{name}: white on accent");
+            assert!(contrast(p.accent, rgb(window)) >= 3.0, "{name}: accent on window");
+            if contrast(Color::WHITE, rgb(highlight)) >= 3.0 {
+                assert_eq!(p.accent, rgb(highlight), "{name}");
+            }
+            assert_eq!(p.popup.with_alpha(1.0), rgb(window), "{name}");
+            let solid = p.dock.last().unwrap().with_alpha(1.0);
+            let k = inks(&p, &[solid], solid);
+            for (ink, c, min) in [
+                ("text", k.text, 7.0),
+                ("muted", k.muted, 7.0),
+                ("faint", k.faint, 3.0),
+                ("good", k.good, 4.5),
+                ("warn", k.warn, 4.5),
+            ] {
+                assert!(
+                    contrast(c, rgb(window)) >= min,
+                    "{name}: {ink} {:.2}",
+                    contrast(c, rgb(window))
+                );
+            }
+            // The red: as every theme's (`assert_inks_read`).
+            assert_inks_read(&p, name);
         }
     }
 

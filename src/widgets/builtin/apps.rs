@@ -528,7 +528,7 @@ fn app_progress_of(exe: &str) -> Option<ButtonProgress> {
 fn app_progress(exe: &str, accent: &str) -> Option<El> {
     let p = app_progress_of(exe)?;
     let color = if p.state & 4 != 0 {
-        ui::RED.to_string()
+        ui::DANGER.to_string()
     } else if p.state & 8 != 0 {
         "#fce100".to_string()
     } else {
@@ -602,7 +602,7 @@ fn app_badge(exe: &str) -> Option<El> {
             .h(if text { 16 } else { 9 });
         let s = if text { s.padding((0.0, 4.0)) } else { s };
         s.radius(8)
-            .bg(ui::RED)
+            .bg(ui::DANGER)
             .border_width(1.5)
             .border_color(ui::dock::BACKGROUND)
             .align(Align::Center)
@@ -1213,7 +1213,7 @@ fn overflow_button(items: Vec<Rc<Item>>, index: usize, on_menu: Rc<dyn Fn(&Item)
         .style(magnify.slot)
         .child(hit_reach(ui::tile::height() as f32, Some(open), None, None))
         .child(
-            label("\u{E712}", 16, if attention { "#ff9f0a" } else { ui::TEXT })
+            label("\u{E712}", 16, if attention { ui::ORANGE } else { ui::TEXT })
                 .s(|s| s.font(crate::menu::FLUENT_FONT).line_height(1.0)),
         )
 }

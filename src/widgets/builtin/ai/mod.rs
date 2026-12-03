@@ -65,7 +65,7 @@ impl Brand {
     }
 }
 
-pub const AMBER: &str = "#ff9f0a";
+pub const AMBER: &str = ui::ORANGE;
 
 /// Meter colour after how much of the window is gone.
 pub fn tone(used: u32) -> &'static str {

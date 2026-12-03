@@ -42,7 +42,7 @@ const ADD_ID: &str = "todo-add";
 const EDIT_ID: &str = "todo-edit";
 const MENU_W: f32 = 220.0;
 /// A streak's flame.
-const FLAME: &str = "#ff9f0a";
+const FLAME: &str = ui::ORANGE;
 
 // Segoe Fluent Icons.
 const G_ADD: u32 = 0xe710;
@@ -397,7 +397,8 @@ fn streak_badge(n: u32, lit: bool) -> El {
                 .padding((0.0, 7.0))
                 .radius(10)
                 .bg(if lit {
-                    "rgba(255,159,10,0.16)"
+                    // Light enough that the streak, in the warning colour, keeps 4.5:1 on it.
+                    "rgba(var(--warn),0.1)"
                 } else {
                     "rgba(var(--ink),0.06)"
                 })
@@ -535,9 +536,9 @@ fn all_done_banner(routines: bool) -> El {
                 .padding((10.0, 12.0))
                 .margin(Sides::all(0.0).bottom(2.0))
                 .radius(10)
-                .bg("rgba(48,209,88,0.12)")
+                .bg("rgba(var(--good),0.12)")
                 .border_width(1)
-                .border_color("rgba(48,209,88,0.28)")
+                .border_color("rgba(var(--good),0.28)")
                 .transition(Prop::Opacity, 200.0, Easing::EaseOut)
                 .transition(Prop::Transform, 280.0, Easing::EaseOut)
         })
