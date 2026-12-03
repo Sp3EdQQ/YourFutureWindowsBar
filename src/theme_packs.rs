@@ -736,11 +736,16 @@ pub fn system_contrast_palette(c: &SystemContrast) -> Palette {
     p
 }
 
-/// The status colours' hues, as they read on a dark surface: green for good, amber for a warning,
-/// red for errors, alerts and destructive actions. `inks` darkens or lightens them for the theme.
+/// The status colours on a dark surface: green for good, amber for a warning, red for errors,
+/// alerts and destructive actions. `inks` lightens them where a theme needs it.
 const GOOD: u32 = 0x30d158;
 const WARN: u32 = 0xff9f0a;
 const BAD: u32 = 0xff453a;
+/// The same on a light surface: Windows' own light-theme colours (Fluent's success, caution and
+/// critical). `inks` darkens them where a theme needs it.
+const GOOD_LIGHT: u32 = 0x0f7b0f;
+const WARN_LIGHT: u32 = 0x9d5d00;
+const BAD_LIGHT: u32 = 0xc42b1c;
 
 /// The colours text and status are drawn in: `var(--text)`, `--muted`, `--faint`, `--good`,
 /// `--warn` and `--bad`, each made readable where the theme puts it (`inks`).
@@ -770,11 +775,12 @@ fn over(c: Color, under: Color) -> Color {
 /// can leave no colour enough contrast, and then they go as far as white (or black) does.
 /// Secondary text is never brighter than the text, nor faint text than secondary text.
 ///
-/// The status colours keep their hue. They read (4.5:1) on the bar's and the menus' own
-/// colours, and under a light bar also over a black wallpaper, which only darkens them; under a
-/// dark bar a white wallpaper would turn them white, so that one is left out. They move at most
-/// 70 % of the way to black or white, and white on the red keeps 3:1, as badges and buttons put
-/// white on it.
+/// The status colours keep their hue and read (4.5:1) on the bar's and the menus' own colours.
+/// On light themes they are Windows' light-theme colours, also read through the glass over a
+/// white wallpaper and darkened only where a theme needs it; a black wallpaper under light glass
+/// is left out, as it would turn them nearly black. On dark themes they lighten at most 70 % of
+/// the way to white (a white wallpaper under dark glass is left out, as it would turn them
+/// white), and white on the red keeps 3:1, as badges and buttons put white on it.
 pub fn inks(p: &Palette, bar: &[Color], menu: Color) -> Inks {
     let surface = p.popup.with_alpha(1.0);
     // Text drawn with an alpha of its own (a pack's faint text) as it shows on the popup colour.
@@ -803,32 +809,41 @@ pub fn inks(p: &Palette, bar: &[Color], menu: Color) -> Inks {
         faint
     };
 
-    let target = away_from(surface);
-    let status_on: &[Color] = if target == Color::BLACK { &all } else { &opaque };
-    let status = |hue: u32, keep: &dyn Fn(Color) -> bool| {
-        let steps: Vec<Color> = (0..=14)
-            .map(|i| mix(rgb(hue), target, i as f32 / 20.0))
-            .filter(|c| keep(*c))
-            .collect();
-        steps
-            .iter()
-            .find(|c| least_contrast(**c, status_on) >= 4.5)
-            .or_else(|| steps.iter().find(|c| least_contrast(**c, &opaque) >= 4.5))
-            .or_else(|| {
-                steps
-                    .iter()
-                    .max_by(|a, b| least_contrast(**a, &opaque).total_cmp(&least_contrast(**b, &opaque)))
-            })
-            .copied()
-            .unwrap_or(rgb(hue))
+    let (good, warn, bad) = if away_from(surface) == Color::BLACK {
+        let mut on = opaque.clone();
+        on.extend(layers.iter().map(|c| over(*c, Color::WHITE)));
+        let ink = |hue: u32| readable(rgb(hue), &on, 4.5);
+        (ink(GOOD_LIGHT), ink(WARN_LIGHT), ink(BAD_LIGHT))
+    } else {
+        let status = |hue: u32, keep: &dyn Fn(Color) -> bool| {
+            let steps: Vec<Color> = (0..=14)
+                .map(|i| mix(rgb(hue), Color::WHITE, i as f32 / 20.0))
+                .filter(|c| keep(*c))
+                .collect();
+            steps
+                .iter()
+                .find(|c| least_contrast(**c, &opaque) >= 4.5)
+                .or_else(|| {
+                    steps
+                        .iter()
+                        .max_by(|a, b| least_contrast(**a, &opaque).total_cmp(&least_contrast(**b, &opaque)))
+                })
+                .copied()
+                .unwrap_or(rgb(hue))
+        };
+        (
+            status(GOOD, &|_| true),
+            status(WARN, &|_| true),
+            status(BAD, &|c| contrast(Color::WHITE, c) >= 3.0),
+        )
     };
     Inks {
         text,
         muted,
         faint,
-        good: status(GOOD, &|_| true),
-        warn: status(WARN, &|_| true),
-        bad: status(BAD, &|c| contrast(Color::WHITE, c) >= 3.0),
+        good,
+        warn,
+        bad,
     }
 }
 
@@ -1286,9 +1301,23 @@ mod tests {
                     assert!(least >= min, "{who}: {name} through the glass {least:.2}");
                 }
             }
-            // Status colours: on the menus and the bar's colours, and under a light bar over a
-            // black wallpaper too; white on the red keeps 3:1.
-            let status_on: &[Color] = if light { &all } else { &opaque };
+            // Status colours: on the menus' and the bar's own colours, and under a light bar also
+            // through the glass over a white wallpaper; white on the red keeps 3:1.
+            let mut status_on = opaque.clone();
+            if light {
+                status_on.extend(layers.iter().map(|c| over(*c, Color::WHITE)));
+                // Windows' light-theme colours, as they are wherever they already read.
+                for (name, c, windows) in [
+                    ("good", k.good, GOOD_LIGHT),
+                    ("warn", k.warn, WARN_LIGHT),
+                    ("bad", k.bad, BAD_LIGHT),
+                ] {
+                    if least_contrast(rgb(windows), &status_on) >= 4.5 {
+                        assert_eq!(c, rgb(windows), "{who}: {name} is Windows' own");
+                    }
+                }
+            }
+            let status_on = status_on.as_slice();
             for (name, c) in [("good", k.good), ("warn", k.warn)] {
                 let least = least_contrast(c, status_on);
                 assert!(least >= 4.5, "{who}: {name} {least:.2}");

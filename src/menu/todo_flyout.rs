@@ -397,7 +397,7 @@ fn streak_badge(n: u32, lit: bool) -> El {
                 .padding((0.0, 7.0))
                 .radius(10)
                 .bg(if lit {
-                    // Light enough that the streak, in the warning colour, keeps 4.5:1 on it.
+                    // Faint: a denser wash would darken the streak's own background.
                     "rgba(var(--warn),0.1)"
                 } else {
                     "rgba(var(--ink),0.06)"
