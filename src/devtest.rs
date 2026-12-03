@@ -362,6 +362,10 @@ pub fn dock_capture(path: &Path, edit: bool) -> i32 {
         .unwrap_or((1200.0, 70.0));
     // The room along the edge, as the dock's window reports it: the apps get their slots.
     crate::widgets::magnify::set_dock_room_screen(if w > h { w } else { h });
+    // `WINDOWSBAR_RS_CAPTURE_DROP=<widget id>`: that folder stack's tile as while files are dragged over it.
+    if let Ok(id) = std::env::var("WINDOWSBAR_RS_CAPTURE_DROP") {
+        crate::widgets::builtin::stacks::show_dragged_over(&id);
+    }
     // `WINDOWSBAR_RS_CAPTURE_SECONDARY=1`: the dock of another display instead, drawn for the
     // primary one (its windows stand in for the other display's).
     let secondary = std::env::var("WINDOWSBAR_RS_CAPTURE_SECONDARY").is_ok().then(|| {
@@ -630,6 +634,13 @@ pub fn flyout_capture(path: &Path, what: &str) -> i32 {
     if let Some(page) = what.strip_prefix("todo") {
         return todo_capture(path, page.trim_start_matches(':'));
     }
+    // "stack" (24 sample files: the grid full, "Pokaż wszystkie"), "stack:few" (7),
+    // "stack:empty", "stack:menu" (a file's right-click menu open), "stack:live" and
+    // "stack:live-reduced" (on screen, frames mid-animation; the second as with Windows'
+    // Animation effects off): the folder stack's grid over a sample folder in %TEMP%.
+    if let Some(page) = what.strip_prefix("stack") {
+        return stack_capture(path, page.trim_start_matches(':'));
+    }
     // "start", "start:all", "start:power", "start:search:<text>": the dock's Start menu.
     if let Some(page) = what.strip_prefix("start") {
         let page = page.trim_start_matches(':').to_string();
@@ -758,6 +769,161 @@ fn todo_capture(path: &Path, page: &str) -> i32 {
             }
         };
         crate::rt::quit(code);
+    });
+    crate::rt::run()
+}
+
+/// Sample items of a folder stack, newest first ("/" ends a folder).
+const STACK_SAMPLES: [&str; 24] = [
+    "Faktura 2026-11.pdf",
+    "Raport kwartalny Q3 2026 — wersja ostateczna.docx",
+    "IMG_20261128_154233.jpg",
+    "Nowy folder/",
+    "zdjęcia_z_wakacji_w_górach.zip",
+    "notatki.txt",
+    "Prezentacja.pptx",
+    "dane.xlsx",
+    "film.mp4",
+    "README.md",
+    "plan-podróży-do-Krakowa-listopad.pdf",
+    "muzyka.mp3",
+    "kopia zapasowa.7z",
+    "obraz.png",
+    "skan dokumentu 001.pdf",
+    "lista zakupów.txt",
+    "wykres.svg",
+    "instrukcja obsługi pralki.pdf",
+    "Projekty/",
+    "certyfikat.cer",
+    "archiwum.tar.gz",
+    "mapa.kml",
+    "styl.css",
+    "skrypt.ps1",
+];
+
+/// The folder stack's grid over a sample folder (see `flyout_capture`).
+fn stack_capture(path: &Path, page: &str) -> i32 {
+    use crate::widgets::builtin::stacks::{Entry, set_listing};
+    crate::theme::follow_look();
+    let count = match page {
+        "empty" => 0,
+        "few" => 7,
+        _ => STACK_SAMPLES.len(),
+    };
+    let folder = std::env::temp_dir().join(format!("wb-stack-capture-{count}"));
+    let _ = std::fs::remove_dir_all(&folder);
+    if let Err(error) = std::fs::create_dir_all(&folder) {
+        elog!("[flyout-capture] {error}");
+        return 1;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut entries = Vec::new();
+    for (i, sample) in STACK_SAMPLES.iter().take(count).enumerate() {
+        let (name, dir) = match sample.strip_suffix('/') {
+            Some(n) => (n, true),
+            None => (*sample, false),
+        };
+        let p = folder.join(name);
+        let made = if dir {
+            std::fs::create_dir_all(&p)
+        } else {
+            std::fs::write(&p, b"WindowsBar")
+        };
+        if let Err(error) = made {
+            elog!("[flyout-capture] {name}: {error}");
+        }
+        // One every 37 minutes, back from now: the first two arrived since the last look.
+        entries.push(Entry {
+            path: p.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            dir,
+            time: now - i as u64 * 37 * 60_000,
+        });
+    }
+    let folder = folder.to_string_lossy().into_owned();
+    set_listing(&folder, entries.clone());
+    let new_since = now - 50 * 60_000;
+    if let Some(mode) = page.strip_prefix("live") {
+        crate::ui::anim::set_reduced_motion(mode == "-reduced");
+        return stack_live(path, &folder, new_since);
+    }
+    let menu = (page == "menu").then(|| entries[1].path.clone());
+    let view = move || crate::menu::stack_flyout::capture_view("stack-capture", &folder, new_since, menu.as_deref());
+    let _ = crate::ui::window::run_view(&view);
+    let path = path.to_path_buf();
+    crate::rt::set_timeout(1200, move || {
+        let code = match paint_view(&view, 500.0, 640.0, &path) {
+            Ok(()) => 0,
+            Err(error) => {
+                elog!("[flyout-capture] {error}");
+                1
+            }
+        };
+        crate::rt::quit(code);
+    });
+    crate::rt::run()
+}
+
+/// The grid in a real window on screen (it takes no focus), screenshot as it opens: from 0 to
+/// 600 ms, to `path` with "-30ms" and so on before its extension.
+fn stack_live(path: &Path, folder: &str, new_since: u64) -> i32 {
+    let (w, h) = crate::menu::stack_flyout::capture_size(folder);
+    let folder = folder.to_string();
+    // Empty until the window has made its graphics (its first frame), as the flyout's window has
+    // by the time it opens: the frames are then timed from the panel's first one.
+    let shown = Rc::new(std::cell::Cell::new(false));
+    let on = shown.clone();
+    let panel = move || {
+        if on.get() {
+            crate::menu::stack_flyout::capture_view("stack-capture", &folder, new_since, None)
+        } else {
+            view().s(move |s| s.w(w).h(h))
+        }
+    };
+    let (screen, _, scale) = crate::native::win32::monitor_at(0, 0);
+    let (pw, ph) = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+    let window = match open(
+        WindowOptions {
+            title: "WindowsBar stack capture".into(),
+            x: screen.left + (screen.right - screen.left - pw) / 2,
+            y: screen.bottom - ph - (120.0 * scale) as i32,
+            width: pw,
+            height: ph,
+            topmost: true,
+            tool: true,
+            no_activate: true,
+            // An even backdrop, so the panel's edges show as it grows.
+            clear: crate::ui::color::Color::parse("#3a6ea5").unwrap_or(crate::ui::color::Color::BLACK),
+            ..Default::default()
+        },
+        panel,
+    ) {
+        Ok(w) => w,
+        Err(error) => {
+            elog!("[flyout-capture] {error}");
+            return 1;
+        }
+    };
+    let stem = path.with_extension("");
+    let named = move |ms: u64| std::path::PathBuf::from(format!("{}-{ms}ms.png", stem.display()));
+    let w = window.clone();
+    crate::rt::set_timeout(700, move || {
+        shown.set(true);
+        w.render_now();
+        for ms in [0u64, 30, 60, 90, 120, 160, 200, 260, 600] {
+            let (hwnd, file) = (w.hwnd(), named(ms));
+            crate::rt::set_timeout(ms, move || {
+                if let Err(error) = crate::snapshot::capture_window(hwnd, &file) {
+                    elog!("[flyout-capture] {error}");
+                }
+            });
+        }
+        crate::rt::set_timeout(800, move || {
+            w.close();
+            crate::rt::quit(0);
+        });
     });
     crate::rt::run()
 }

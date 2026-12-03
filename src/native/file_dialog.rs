@@ -1,5 +1,6 @@
 //! The system Open and Save dialogs (IFileOpenDialog, IFileSaveDialog): what Tarve's
-//! `app.openFileDialog` gave the widget settings' file options, and the backup's file.
+//! `app.openFileDialog` gave the widget settings' file options, and the backup's file. The Open
+//! dialog also picks folders (the folder stack's folder).
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
@@ -20,6 +21,28 @@ pub fn open_file_dialog(owner: Option<HWND>, title: &str, filters: &[(String, Ve
         set_filters(&dialog, filters);
         if let Ok(options) = dialog.GetOptions() {
             let _ = dialog.SetOptions(options | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        dialog.Show(owner.unwrap_or_default()).ok()?;
+        result(&dialog)
+    }
+}
+
+/// Asks for a folder (FOS_PICKFOLDERS): `title` on the dialog, opening in `start` when it names a
+/// folder. None when cancelled. Modal to `owner`, as `open_file_dialog`.
+pub fn pick_folder_dialog(owner: Option<HWND>, title: &str, start: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::{FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, IShellItem, SHCreateItemFromParsingName};
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetTitle(&HSTRING::from(title));
+        if let Ok(options) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        let start = start.trim();
+        if !start.is_empty() {
+            let folder: windows::core::Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(start), None);
+            if let Ok(folder) = folder {
+                let _ = dialog.SetFolder(&folder);
+            }
         }
         dialog.Show(owner.unwrap_or_default()).ok()?;
         result(&dialog)

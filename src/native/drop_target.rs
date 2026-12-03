@@ -2,7 +2,9 @@
 //! does: the shell's own drop target of the pinned item (the .lnk, the program or
 //! shell:AppsFolder\<AUMID>) gets a data object of the files through IDropTarget, so the app
 //! starts with them exactly as when they are dropped on that shortcut in Explorer (arguments,
-//! working folder, packaged-app activation included).
+//! working folder, packaged-app activation included). A folder's drop target (the folder stack)
+//! moves or copies the files by Explorer's own rules; `HeldDrop` holds it through the drag, so
+//! the pointer shows which it will be.
 //!
 //! The dock's window itself is an OLE drop target through the UI engine (`on_file_drop`,
 //! ui::file_drop); this module only forwards the drop to the shell item.
@@ -45,6 +47,77 @@ fn drop_target_of(target: &str) -> Option<IDropTarget> {
     unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
         item.BindToHandler::<_, IDropTarget>(None, &BHID_SFUIObject).ok()
+    }
+}
+
+/// The mouse buttons of a key state (MK_LBUTTON, MK_RBUTTON, MK_MBUTTON): released at the drop.
+const BUTTONS: u32 = 0x1 | 0x2 | 0x10;
+
+/// A drag of files held over a shell item (a folder), as Explorer holds one: the item's own drop
+/// target says, as the keys change, what a drop would do (move on the same drive, copy to another,
+/// Ctrl copies, Shift moves, Alt links: Explorer's rules), and then takes the drop or the leave.
+/// Unfinished, it is left (DragLeave) when it goes.
+pub struct HeldDrop {
+    data: IDataObject,
+    target: IDropTarget,
+    done: bool,
+}
+
+impl HeldDrop {
+    /// Enters the drag of `paths` over `target` with the key state `keys` (MK_*), at `point`
+    /// (screen px): the drop it holds and the effect a drop would have now (DROPEFFECT_*, 0: none).
+    /// None when the item takes no drop at all.
+    pub fn enter(target: &str, paths: &[String], keys: u32, point: (i32, i32)) -> Option<(HeldDrop, u32)> {
+        if paths.is_empty() {
+            return None;
+        }
+        let data = data_object_of(paths)?;
+        let target = drop_target_of(target)?;
+        let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let pt = POINTL { x: point.0, y: point.1 };
+        unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(keys), pt, &mut effect) }.ok()?;
+        Some((
+            HeldDrop {
+                data,
+                target,
+                done: false,
+            },
+            effect.0,
+        ))
+    }
+
+    /// The drag moved or the keys changed: the effect a drop would have now.
+    pub fn over(&self, keys: u32, point: (i32, i32)) -> u32 {
+        let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let pt = POINTL { x: point.0, y: point.1 };
+        match unsafe { self.target.DragOver(MODIFIERKEYS_FLAGS(keys), pt, &mut effect) } {
+            Ok(()) => effect.0,
+            Err(_) => 0,
+        }
+    }
+
+    /// Drops the files with the keys of the last move (`keys`, the buttons released): the item
+    /// moves, copies or links them (after a right-button drag, it asks which). True when the item
+    /// took the drop.
+    pub fn finish(mut self, keys: u32, point: (i32, i32)) -> bool {
+        self.done = true;
+        let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let pt = POINTL { x: point.0, y: point.1 };
+        // A folder answers no effect after a move: it moved the files itself (an optimized move,
+        // so the source has nothing to delete).
+        unsafe {
+            self.target
+                .Drop(&self.data, MODIFIERKEYS_FLAGS(keys & !BUTTONS), pt, &mut effect)
+        }
+        .is_ok()
+    }
+}
+
+impl Drop for HeldDrop {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = unsafe { self.target.DragLeave() };
+        }
     }
 }
 
