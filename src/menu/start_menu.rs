@@ -143,10 +143,6 @@ fn refresh() {
     }
 }
 
-fn solid_background() -> String {
-    crate::theme_packs::css(crate::theme_packs::active().popup.with_alpha(1.0))
-}
-
 fn nowrap(text: impl Into<String>, size: f32, color: &str) -> El {
     label(text, size, color).s(|s| s.nowrap().ellipsis().clip())
 }
@@ -798,7 +794,7 @@ fn popup_box(items: Vec<El>) -> El {
                 .padding(5)
                 .gap(1)
                 .radius(8)
-                .bg(solid_background().as_str())
+                .bg(crate::theme::menu_solid_background().as_str())
                 .border_width(1)
                 .border_color(crate::theme::MENU_RIM)
                 .shadow(shadow(0.0, 8.0, 24.0, "rgba(0,0,0,0.35)"))

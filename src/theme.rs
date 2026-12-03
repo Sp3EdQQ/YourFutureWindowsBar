@@ -8,6 +8,8 @@
 use crate::config::{self, DockMode, Material};
 use crate::native::shell_icon::system_scale;
 use crate::services::taskbar_prefs;
+use crate::theme_packs::Palette;
+use crate::ui::color::Color;
 use crate::util::{js_parse_float, js_round};
 
 pub const BAR_HEIGHT_MIN: f64 = 40.0;
@@ -200,23 +202,31 @@ pub mod ui {
     pub const DANGER: &str = "#ff453a";
 }
 
+/// The bar's flat fill in `palette`'s colours: its dock colour at the glass's mean alpha (Glass)
+/// or opaque (Solid), times the user's `opacity`; None when the bar has no surface.
+fn bar_fill(palette: &Palette, material: Material, opacity: f64) -> Option<Color> {
+    let a = opacity.clamp(0.2, 1.0) as f32;
+    let dock = palette.dock.last().copied().unwrap_or_default();
+    let (top, bottom) = palette.glass;
+    match material {
+        Material::Glass => Some(dock.with_alpha((top + bottom) / 2.0 * a)),
+        Material::Solid => Some(dock.with_alpha(a)),
+        Material::None => None,
+    }
+}
+
 /// The bar background at the user's opacity (the theme's #0c0c0e).
 pub fn dock_background(opacity: f64) -> String {
     let a = opacity.clamp(0.2, 1.0) as f32;
     let palette = crate::theme_packs::active();
     let (top, bottom) = palette.glass;
-    let stops = palette.dock;
+    let stops = &palette.dock;
     let css = crate::theme_packs::css;
-    match config::get(|c| c.dock_material) {
-        // Flat glass (the default, or a theme with one dock colour): the theme's dock colour, the
-        // one `Solid` uses, at the gradient's mean alpha.
-        Material::Glass if !config::get(|c| c.dock_gradient) || stops.len() < 2 => {
-            let dock = stops.last().copied().unwrap_or_default();
-            css(dock.with_alpha((top + bottom) / 2.0 * a))
-        }
+    let (material, gradient) = config::get(|c| (c.dock_material, c.dock_gradient));
+    match material {
         // opentaskbar's glass: the theme's colours from 63% at the top to 69% at the bottom
         // (the default theme's #2B313E over #1B2029).
-        Material::Glass => {
+        Material::Glass if gradient && stops.len() >= 2 => {
             let n = stops.len() - 1;
             let parts: Vec<String> = stops
                 .iter()
@@ -232,8 +242,9 @@ pub fn dock_background(opacity: f64) -> String {
                 .collect();
             format!("linear-gradient(to bottom, {})", parts.join(", "))
         }
-        Material::Solid => css(stops.last().copied().unwrap_or_default().with_alpha(a)),
-        Material::None => "rgba(0,0,0,0)".to_string(),
+        // Flat glass (the default, or a theme with one dock colour) and the solid fill: the
+        // theme's dock colour, glass at the gradient's mean alpha.
+        _ => bar_fill(&palette, material, opacity).map_or_else(|| "rgba(0,0,0,0)".to_string(), css),
     }
 }
 
@@ -288,13 +299,26 @@ pub fn dock_sheen() -> Option<String> {
     ))
 }
 
-/// Menus, previews, tips and flyouts: opentaskbar's popup surface (#252B37 at 97%) or solid.
+/// The menus' colour in `palette`: the bar's flat fill when the bar has a surface (flat even
+/// with the gradient on), else the theme's popup surface (#252B37 at 97%); opaque when
+/// `menu_material` is Solid.
+pub fn menu_color(palette: &Palette) -> Color {
+    let (dock, menu, opacity) = config::get(|c| (c.dock_material, c.menu_material, c.opacity));
+    let fill = bar_fill(palette, dock, opacity).unwrap_or(palette.popup);
+    match menu {
+        Material::Solid => fill.with_alpha(1.0),
+        _ => fill,
+    }
+}
+
+/// Menus, previews, tips and flyouts: the bar's colour (see `menu_color`).
 pub fn menu_background() -> String {
-    let popup = crate::theme_packs::active().popup;
-    crate::theme_packs::css(match config::get(|c| c.menu_material) {
-        Material::Solid => popup.with_alpha(1.0),
-        _ => popup,
-    })
+    crate::theme_packs::css(menu_color(&crate::theme_packs::active()))
+}
+
+/// The menus' colour, opaque: small menus over a menu (in the Start menu, in the to-do list).
+pub fn menu_solid_background() -> String {
+    crate::theme_packs::css(menu_color(&crate::theme_packs::active()).with_alpha(1.0))
 }
 
 /// The settings window's surface over its acrylic backdrop (the theme's, at 74%).
@@ -456,5 +480,32 @@ mod tests {
         assert_eq!(dock_background(0.5), "rgba(27,32,41,0.330)");
         assert!(dock_sheen().is_none());
         assert!(dock_rim().is_some());
+    }
+
+    #[test]
+    fn menus_take_the_bars_colour() {
+        config::update(|c| {
+            c.dock_material = Material::Glass;
+            c.dock_gradient = true;
+            c.menu_material = Material::Glass;
+            c.opacity = 1.0;
+        });
+        // The bar's flat glass, even with its gradient on.
+        assert_eq!(menu_background(), "rgba(27,32,41,0.660)");
+        config::update(|c| c.opacity = 0.5);
+        assert_eq!(menu_background(), "rgba(27,32,41,0.330)");
+        // "Pełne" menus: the bar's colour, opaque.
+        config::update(|c| c.menu_material = Material::Solid);
+        assert_eq!(menu_background(), "rgba(27,32,41,1.000)");
+        config::update(|c| {
+            c.dock_material = Material::Solid;
+            c.menu_material = Material::Glass;
+        });
+        assert_eq!(menu_background(), "rgba(27,32,41,0.500)");
+        assert_eq!(menu_solid_background(), "rgba(27,32,41,1.000)");
+        // A bar without a surface: the theme's popup colour (#252B37 at 97%).
+        config::update(|c| c.dock_material = Material::None);
+        assert_eq!(menu_background(), "rgba(37,43,55,0.970)");
+        assert_eq!(menu_solid_background(), "rgba(37,43,55,1.000)");
     }
 }
