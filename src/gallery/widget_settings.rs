@@ -1,5 +1,5 @@
 //! Port of `src/gallery/WidgetSettings.tsx`: the dialog with the options of one placed widget,
-//! drawn from its `settings` (toggle, choice, text/secret, file).
+//! drawn from its `settings` (toggle, choice, text/secret, file, folder).
 
 use serde_json::Value;
 
@@ -160,6 +160,38 @@ fn file_setting(s: &Setting, filters: &[(String, Vec<String>)], value: String, c
         .key(s.key)
 }
 
+/// A folder option: the chosen folder's path (or what an empty value means), and buttons to pick
+/// one with the folder dialog or go back to the widget's default.
+fn folder_setting(s: &Setting, placeholder: &str, value: String, ctx: Ctx) -> El {
+    let key = s.key;
+    let title = s.label.clone();
+    let mut buttons = row().s(|st| st.gap(6));
+    if !value.is_empty() {
+        let c = ctx.clone();
+        buttons = buttons.child(button("Domyślny", false, move || {
+            set_setting(&c, key, Value::String(String::new()))
+        }));
+    }
+    let start = value.clone();
+    buttons = buttons.child(button("Wybierz…", false, move || {
+        let owner = super::gallery_window().map(|w| w.hwnd());
+        if let Some(path) = crate::native::file_dialog::pick_folder_dialog(owner, &title, &start) {
+            set_setting(&ctx, key, Value::String(path));
+        }
+    }));
+    let description = if value.is_empty() {
+        match &s.description {
+            Some(d) => format!("{placeholder}. {d}"),
+            None => placeholder.to_string(),
+        }
+    } else {
+        value
+    };
+    setting(&s.label, Some(&description), true, buttons)
+        .unwrap_or_else(crate::ui::view)
+        .key(s.key)
+}
+
 /// Segmented buttons while they fit beside the label, a drop-down otherwise, as Windows Settings
 /// switches to a ComboBox for long lists.
 fn choice_setting(id: &str, value: &str, options: &[(String, String)], on_change: impl Fn(String) + 'static) -> El {
@@ -233,6 +265,7 @@ pub fn widget_settings_modal() {
         let key = s.key;
         let el = match &s.kind {
             SettingKind::File { filters } => file_setting(s, filters, value_string(&value), c),
+            SettingKind::Folder { placeholder } => folder_setting(s, placeholder, value_string(&value), c),
             SettingKind::Text { placeholder, secret } => {
                 text_setting(&id, s, placeholder, *secret, value_string(&value), c)
             }

@@ -3,6 +3,7 @@
 //! on the UI thread; the window finds the target under the pointer (`window::file_drag`).
 
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, POINTL};
 use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
@@ -17,8 +18,20 @@ use windows::core::implement;
 
 use super::window::{FileEvent, file_drag};
 
+/// What the pointer shows over the element that has it: the effect (DROPEFFECT_*) for the key
+/// state (MK_*) and screen point.
+pub type EffectHint = Rc<dyn Fn(u32, (i32, i32)) -> u32>;
+
 thread_local! {
     static OLE: Cell<bool> = const { Cell::new(false) };
+    static HINT: RefCell<Option<EffectHint>> = const { RefCell::new(None) };
+}
+
+/// The element under the drag says what a drop on it would do (a folder: move or copy), until it
+/// is left; None: a plain copy. Set from its `on_file_drag_enter`, cleared on leave and drop. The
+/// drop itself always answers the source "copy", so the source never deletes what it dragged.
+pub fn set_effect_hint(hint: Option<EffectHint>) {
+    HINT.with(|h| *h.borrow_mut() = hint);
 }
 
 #[implement(IDropTarget)]
@@ -29,6 +42,15 @@ struct Target {
 
 fn effect(accepted: bool) -> DROPEFFECT {
     if accepted { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
+}
+
+/// The pointer's effect while dragging: the hint's, when the element under it gave one.
+fn hover_effect(accepted: bool, keys: MODIFIERKEYS_FLAGS, pt: &POINTL) -> DROPEFFECT {
+    let hint = HINT.with(|h| h.borrow().clone());
+    match hint {
+        Some(hint) if accepted => DROPEFFECT(hint(keys.0, (pt.x, pt.y))),
+        _ => effect(accepted),
+    }
 }
 
 /// The paths of a data object's files (CF_HDROP), as Explorer hands them over.
@@ -67,7 +89,7 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(
         &self,
         data: Option<&IDataObject>,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect_out: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
@@ -75,27 +97,28 @@ impl IDropTarget_Impl for Target_Impl {
         let accepted = !paths.is_empty() && file_drag(self.hwnd, FileEvent::Enter(paths), (pt.x, pt.y));
         *self.accepted.borrow_mut() = accepted;
         if !effect_out.is_null() {
-            unsafe { *effect_out = effect(accepted) };
+            unsafe { *effect_out = hover_effect(accepted, keys, pt) };
         }
         Ok(())
     }
 
     fn DragOver(
         &self,
-        _keys: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect_out: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let accepted = file_drag(self.hwnd, FileEvent::Over, (pt.x, pt.y));
         *self.accepted.borrow_mut() = accepted;
         if !effect_out.is_null() {
-            unsafe { *effect_out = effect(accepted) };
+            unsafe { *effect_out = hover_effect(accepted, keys, pt) };
         }
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         file_drag(self.hwnd, FileEvent::Leave, (0, 0));
+        set_effect_hint(None);
         Ok(())
     }
 
@@ -107,6 +130,7 @@ impl IDropTarget_Impl for Target_Impl {
         effect_out: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let accepted = file_drag(self.hwnd, FileEvent::Drop, (pt.x, pt.y));
+        set_effect_hint(None);
         if !effect_out.is_null() {
             unsafe { *effect_out = effect(accepted) };
         }

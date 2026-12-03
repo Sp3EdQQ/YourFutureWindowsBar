@@ -61,6 +61,11 @@ pub enum SettingKind {
     File {
         filters: Vec<(String, Vec<String>)>,
     },
+    /// A folder picked with the system folder dialog; stored as its full path ("" = the widget's
+    /// default, which `placeholder` names).
+    Folder {
+        placeholder: String,
+    },
     /// A widget's own controls under the label (a sign-in form): nothing in the config.
     Custom(Rc<dyn Fn() -> El>),
 }
@@ -121,6 +126,19 @@ impl Setting {
             label: label.into(),
             description: None,
             kind: SettingKind::Secret {
+                placeholder: placeholder.into(),
+            },
+            when: None,
+        }
+    }
+    /// A folder, picked with the system folder dialog; `placeholder` names what an empty value
+    /// means ("Pobrane (domyślnie)").
+    pub fn folder(key: &'static str, label: &str, placeholder: &str) -> Setting {
+        Setting {
+            key,
+            label: label.into(),
+            description: None,
+            kind: SettingKind::Folder {
                 placeholder: placeholder.into(),
             },
             when: None,

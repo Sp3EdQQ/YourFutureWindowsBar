@@ -6,6 +6,7 @@ pub mod dock_menu;
 pub mod drag_ghost;
 pub mod hover_tip;
 pub mod media_flyout;
+pub mod stack_flyout;
 pub mod start_menu;
 pub mod system_flyout;
 pub mod todo_flyout;
@@ -45,6 +46,7 @@ pub fn popup_open() -> bool {
         || start_menu::start_menu_open()
         || chart_panel::chart_panel_open()
         || todo_flyout::todo_flyout_open()
+        || stack_flyout::stack_flyout_open()
 }
 
 /// A small button at a row's end (the jump list's pin), run instead of the row's action.
