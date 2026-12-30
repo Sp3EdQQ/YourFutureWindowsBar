@@ -1,182 +1,113 @@
-# windows-bar-rs
+# WindowsBar
 
-A dock with widgets that replaces the Windows 11 taskbar, written in Rust.
+<a href="README.md"><img src="zrzuty/jezyk/pl-wybrany.svg" alt="Polski (wybrany)" height="34"></a> <a href="README.en.md"><img src="zrzuty/jezyk/en.svg" alt="English" height="34"></a>
 
-It is a native port of **windows-bar**, a TypeScript taskbar, done function by function so that it
-behaves the same but runs without a JavaScript runtime. It draws with Direct2D and DirectWrite on
-DirectComposition. Everything it needs, fonts and themes included, is built into a single `.exe`.
-The interface is in Polish.
+## Spis treści
 
-> [PORTING.md](PORTING.md) maps every file of the TypeScript original to its Rust port, records
-> the technical decisions, and lists the features added on top of the original.
+- [Co robi ten program](#co-robi-ten-program)
+- [Jak zainstalować](#jak-zainstalować)
+- [Jak używać](#jak-używać)
+- [Pomoc](#pomoc)
+- [Technologia](#technologia)
 
-## Download
+## Co robi ten program
 
-Get `windows-bar-rs.exe` from the
-[latest release](https://github.com/Sp3EdQQ/YourFutureWindowsBar/releases/latest) and run it. It is
-one portable exe for Windows 11 x64: no installer, and nothing else to install (neither Rust nor
-the Visual C++ runtime). Running it starts the dock and hides Windows' taskbar.
+Pasek zadań w Windows 11 pokazuje tylko ikony i zegar? Ten program zastępuje go własnym paskiem, na którym masz też pogodę, muzykę, kalendarz i wszystko, co chcesz mieć pod ręką.
 
-- The exe is not signed, so on first run SmartScreen may say "Windows protected your PC". Click
-  **More info**, then **Run anyway**. The release also has a `.sha256` file to compare with
-  `Get-FileHash windows-bar-rs.exe`.
-- To quit, right-click an empty spot on the dock and choose **Zamknij WindowsBar**, or run
-  `windows-bar-rs.exe --quit`. Windows' taskbar comes back when the dock closes; if it ever does
-  not, run `windows-bar-rs.exe --restore`.
-- Settings live in `%APPDATA%\windows-bar-rs` (see [Files](#files)), not next to the exe.
-- Move the exe to a folder of its own before you turn on "start with Windows": the autostart entry
-  starts the exe from where it is.
-- To build it yourself, see [Requirements](#requirements) and [Build and run](#build-and-run).
+Na przykład obok otwartych aplikacji widzisz, co teraz gra, ile zajmuje pamięć i ile baterii zostało w słuchawkach. Najeżdżasz na aplikację i widzisz podgląd jej okien. Przeciągasz jedną na drugą i masz grupę.
 
-## Features
+Zwykły pasek zadań pozwala zmienić niewiele. Ten postawisz przy dowolnej krawędzi ekranu, ukryjesz, powiększysz i przebierzesz w jeden z gotowych motywów. Gdy go zamkniesz, pasek Windows wraca na miejsce.
 
-**The dock**
+## Jak zainstalować
 
-- Takes over from Windows' taskbar: Explorer's taskbar stays hidden while the dock runs. If the
-  dock dies, a watchdog process brings the taskbar back.
-- Sits on any screen edge, with its own alignment, size presets and scale. It can float, with a
-  macOS-style magnification effect.
-- Auto-hide: off, smart (it hides when a window touches it) or always.
-- Optional docks on the other displays, a second row of widgets, and a second bar along the
-  opposite edge of the screen.
-- The strip under a floating dock takes on the colour of the app in front.
+1. Pobierz **windows-bar-rs.exe** z [najnowszego wydania](https://github.com/Sp3EdQQ/YourFutureWindowsBar/releases/latest).
+2. Przenieś plik do osobnego folderu, na przykład `C:\WindowsBar`.
+3. Uruchom go. Jeśli Windows pokaże ostrzeżenie, kliknij **Więcej informacji**, a potem **Uruchom mimo to**. Pojawia się, bo program nie ma płatnego podpisu.
 
-**Apps and the shell**
+Potrzebny jest 64-bitowy Windows 11. Niczego więcej nie trzeba instalować.
 
-- Running windows and taskbar pins, with live DWM thumbnail previews, Aero Peek, jump lists,
-  badges, progress bars and thumbnail toolbars.
-- Drag to reorder, drop files on apps, hold one app on another to group them, folder stacks, a
-  bounce when an app starts.
-- The notification area is hosted in the dock, with a flyout for hidden icons. Network, volume,
-  battery, keyboard layout and clock sit next to it.
-- Start, Search, Task View with virtual desktops, and Show desktop.
+## Jak używać
 
-**Widgets**
+1. Kliknij puste miejsce na pasku prawym przyciskiem i wybierz **Widżety…**. Przy tych, które chcesz mieć, kliknij **Dodaj**.
+2. Przeciągnij je na pasku w wybrane miejsce. Dopóki okno jest otwarte, czerwony „−” usuwa widżet.
+3. Z tego samego menu wybierz **Ustawienia paska…**. Zmienisz tam położenie, rozmiar, ukrywanie i motyw.
+4. Włącz **Uruchamiaj z systemem Windows**, żeby pasek pojawiał się razem z komputerem.
 
-| Group | Widgets |
-| --- | --- |
-| Clocks | digital, world clocks, calendar, clock with weather |
-| Weather and media | Open-Meteo forecast, now playing with a media flyout and the player's own volume |
-| Sound and quick settings | per-app volume mixer, output and input devices, Wi-Fi, Bluetooth, Night Light |
-| Hardware | CPU, RAM and GPU rings, temperatures, storage, network, top processes, battery, wireless device batteries (Bluetooth, Logitech, Razer, SteelSeries, Corsair, HyperX, Xbox controllers) |
-| Productivity | pomodoro, timer, stopwatch, tasks, to-dos, notes, progress |
-| Launcher | search, commands, recent files, screen time, day timeline |
-| Actions | audio output, microphone, brightness, Recycle Bin, wallpaper, shell actions |
-| Finance | markets, crypto, stocks, watchlist, currencies, totals with a chart panel, revenue (Stripe and other providers), XTB account |
-| Online | GitHub, LeetCode, iCal calendars, Linear, Supabase, Resend, Plausible, Dub, Garmin Connect (steps, Body Battery, sleep, resting heart rate, stress, training readiness, HRV, last activity) |
-| AI usage | Claude, ChatGPT (Codex), Gemini CLI, GitHub Copilot, OpenRouter, Cursor, Antigravity, OpenCode, DeepSeek, Z.ai |
+Do wyboru jest około 100 widżetów: zegary, pogoda, muzyka, głośność, stan komputera, zadania, notatki, kursy walut i akcji, kalendarze, GitHub, Garmin czy limity asystentów AI. Część z nich, na przykład GitHub, poprosi o dane do Twojego konta.
 
-**Look and settings**
+## Pomoc
 
-- A settings window with a widget gallery, the dock's settings and a theme page.
-- Themes: a default palette and six bundled packs (Catppuccin, Gruvbox, Nord, Prism, Solarized,
-  Tokyo Night). You can add your own themes and icon packs in
-  [opentaskbar](https://github.com/alztrk/opentaskbar)'s format.
-- Light and dark mode, and glass materials for the bar, widgets and popups.
-- Keyboard shortcuts, focus mode, dock profiles, settings backup, start with Windows.
-- API keys are encrypted with DPAPI and never written to `config.json`.
+- **Pasek Windows nie wrócił:** naciśnij Win+R i wpisz ścieżkę do programu z dopiskiem `--restore`, na przykład `"C:\WindowsBar\windows-bar-rs.exe" --restore`.
+- **Chcesz wrócić do zwykłego paska:** kliknij puste miejsce prawym przyciskiem i wybierz **Zamknij WindowsBar**.
+- **Coś nie działa:** [opisz problem](https://github.com/Sp3EdQQ/YourFutureWindowsBar/issues) i dołącz plik `windows-bar-rs.log` z folderu `%APPDATA%\windows-bar-rs`.
+- **Aktualizacja:** zamknij pasek i podmień plik exe na nowszy. Program nie aktualizuje się sam, a ustawienia zostają.
+- **Usuwanie:** wyłącz **Uruchamiaj z systemem Windows**, zamknij pasek i usuń plik exe. Ustawienia są w `%APPDATA%\windows-bar-rs`, a zapisane klucze w `%LOCALAPPDATA%\windows-bar-rs`.
 
-## Requirements
+## Technologia
 
-- Windows 11, 64-bit.
-- To build: Rust stable with the GNU toolchain (`x86_64-pc-windows-gnu`). Visual Studio is not
-  needed.
+Program jest napisany w Ruście. Rysuje go Direct2D i DirectWrite na DirectComposition, a układ liczy biblioteka Taffy. Czcionki i motywy są w jednym pliku exe. Z internetem łączą się widżety, które tego potrzebują, na przykład pogoda (Open-Meteo) i kursy. Klucze do Twoich kont szyfruje DPAPI, czyli ochrona wbudowana w Windows, i nie trafiają one do pliku z ustawieniami.
+
+### Jeden program bez środowiska w tle
+
+Ten pasek to natywna wersja projektu windows-bar, napisanego w TypeScripcie. Taki program potrzebuje do działania środowiska JavaScript, które musi pracować cały czas razem z paskiem.
+
+Tutaj każda funkcja została przepisana na Rusta, razem z silnikiem okien, układu i animacji. Zachowanie jest takie samo, a dodatkowe środowisko znika. [PORTING.md](PORTING.md) pokazuje plik po pliku, co skąd pochodzi, i wyjaśnia decyzje techniczne.
+
+### Pasek Windows zawsze wraca
+
+Program, który ukrywa pasek zadań, może się zawiesić i zostawić Cię bez niego.
+
+- **Pilnuje go drugi proces.** Gdy pasek przestanie działać, ten proces przywraca pasek Windows i zajęte miejsce na ekranie.
+- **Jest wyjście awaryjne.** Opcja `--restore` działa także wtedy, gdy program nie jest uruchomiony.
+
+### Opcje wiersza poleceń
+
+Naraz działa jeden pasek. Ponowne uruchomienie programu otwiera jego ustawienia.
+
+| Opcja | Co robi |
+|---|---|
+| `--settings` | otwiera ustawienia |
+| `--widgets` | otwiera listę widżetów |
+| `--quit` | zamyka pasek |
+| `--restore` | przywraca pasek Windows |
+| `--autostart on\|off` | włącza lub wyłącza uruchamianie z Windows |
+| `--probe` | wypisuje, co program odczytał z tego komputera |
+| `--dock-bench [klatki]` | mierzy, ile czasu zajmuje rysowanie paska |
+
+Własne motywy wrzuć do `%APPDATA%\windows-bar-rs\themes\<nazwa>`. Format jest taki jak w [opentaskbar](https://github.com/alztrk/opentaskbar).
+
+### Budowanie ze źródeł
+
+Potrzebny jest [Rust](https://rustup.rs) z zestawem GNU. Visual Studio nie jest potrzebne.
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-gnu
-```
-
-## Build and run
-
-```powershell
 cargo build --release
 ```
 
-The program is then at `target\release\windows-bar-rs.exe`. Running it starts the dock and hides
-Windows' taskbar. `cargo run` starts a debug build, which logs to the console.
+Gotowy plik pojawi się w `target\release\windows-bar-rs.exe`. Jego uruchomienie od razu ukrywa pasek Windows.
 
-Only one dock runs per user: starting the program again opens the settings window of the dock that
-is already running.
-
-### Command line
-
-| Option | What it does |
-| --- | --- |
-| `--settings` | opens the dock's settings |
-| `--widgets` | opens the widget gallery |
-| `--quit` | closes the running dock |
-| `--restore` | brings Windows' taskbar back, closing a running dock first; works with no dock running too |
-| `--autostart on\|off` | turns "start with Windows" on or off, then exits |
-| `--probe` | prints what the dock reads on this PC (settings, scale, taskbar preferences) |
-| `--dock-bench [frames]` | measures the dock's frame cost offscreen while a pointer moves across its icons |
-
-If the taskbar does not come back for any reason, run:
-
-```powershell
-windows-bar-rs.exe --restore
-```
-
-## Files
-
-| What | Where |
-| --- | --- |
-| Settings | `%APPDATA%\windows-bar-rs\config.json` (on first start, the TypeScript original's `%APPDATA%\windows-bar\config.json` is imported if it exists) |
-| Log (release build) | `%APPDATA%\windows-bar-rs\windows-bar-rs.log` |
-| Your own themes | `%APPDATA%\windows-bar-rs\themes\<name>\` |
-| API keys, the Garmin sign-in tokens | `%LOCALAPPDATA%\windows-bar-rs\secrets\` (DPAPI) |
-
-## Development
-
-Debug builds have extra options that draw parts of the app to a PNG without touching a dock that is
-already running:
-
-| Option | What it draws or tests |
-| --- | --- |
-| `--snapshot out.png [scale]` | the UI engine's test scene |
-| `--demo`, `--demo-capture out.png` | the UI engine in a real window |
-| `--engine-test` | runs input through the engine in a real window |
-| `--dock-capture out.png [edit]` | the dock, optionally in edit mode |
-| `--gallery-capture out.png [settings\|<widget id>]` | the settings window or a widget's settings |
-| `--gallery-live out.png [settings\|themes]` | the real settings window on screen, screenshot once it settles |
-| `--flyout-capture out.png sound\|media\|quick\|wifi…` | the flyouts |
-| `--hotkey-check` | registers a shortcut, presses it, and says whether it arrived |
-| `--backup-check dir` | exports a backup, switches profiles and imports it back |
-
-The capture options read the live `config.json`. To test with other settings, point `APPDATA` at a
-scratch folder that holds a copy of `windows-bar-rs\config.json`.
+`cargo run` uruchamia wersję testową, która wypisuje dziennik w konsoli. Umie ona narysować pasek do pliku PNG bez ruszania tego, który już działa:
 
 ```powershell
 cargo run -- --dock-capture dock.png
 ```
 
-Code style: `rustfmt` with `max_width = 120` ([rustfmt.toml](rustfmt.toml)). Code comments are in
-English, the user interface is in Polish.
+Podobnie działają `--gallery-capture` (ustawienia) i `--flyout-capture` (wysuwane panele), a `--engine-test`, `--hotkey-check` i `--backup-check` sprawdzają obsługę myszy, skróty i kopię zapasową. Czytają one Twoje prawdziwe ustawienia, więc do prób wskaż w `APPDATA` folder z ich kopią.
 
-`build.rs` embeds the icon (`assets/icon.ico`) and the version from `Cargo.toml` into the exe.
-GitHub Actions builds the release exe on every push and pull request to `master`
-([build.yml](.github/workflows/build.yml)). Pushing a tag that matches the version in `Cargo.toml`,
-such as `v0.1.0`, publishes a GitHub Release with the exe and its checksum
-([release.yml](.github/workflows/release.yml)).
+Kod formatuje `rustfmt`. GitHub Actions buduje exe przy każdej zmianie na `master`, a tag zgodny z wersją w `Cargo.toml`, na przykład `v0.1.0`, publikuje wydanie z plikiem i sumą kontrolną.
 
-### Layout
+| Folder | Zawartość |
+|---|---|
+| `src/ui`, `src/rt.rs` | silnik okien, układu, rysowania i animacji oraz pętla zdarzeń |
+| `src/native` | funkcje Windows: ikony przy zegarze, podglądy okien, dźwięk, Wi-Fi |
+| `src/services` | dane dla widżetów |
+| `src/dock`, `src/menu`, `src/gallery` | pasek, menu i okno ustawień |
+| `src/widgets` | widżety |
+| `assets` | czcionki, ikona i motywy |
 
-| Folder | Contents |
-| --- | --- |
-| `src/ui` | the UI engine: element tree, styles, Taffy layout, DirectWrite text, Direct2D painting, windows, input, animations, controls |
-| `src/rt.rs` | the event loop: Win32 messages, JavaScript-style timers, a worker pool |
-| `src/native` | Windows APIs: shell, tray, DWM, audio, Wi-Fi, HID, media, jump lists… |
-| `src/services` | what the widgets read: windows, pins, status, weather, finance, AI usage… |
-| `src/dock` | the dock's view and state, the other displays' docks, the second bar |
-| `src/widgets` | the widget system and the built-in widgets (`builtin/`) |
-| `src/menu` | menus, tips, flyouts, window previews, the chart panel |
-| `src/gallery` | the settings window: widgets, settings, themes |
-| `assets` | fonts, the tray icon and the bundled themes (all built into the `.exe`) |
+### Cudze elementy
 
-## Third-party
-
-- [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1
-  ([assets/fonts/LICENSE.txt](assets/fonts/LICENSE.txt)).
-- Theme packs, the default palette and several features (GPU ring, device batteries, AI providers,
-  sound and network flyouts) are modelled on [opentaskbar](https://github.com/alztrk/opentaskbar),
-  MIT License ([assets/themes/LICENSE-opentaskbar.txt](assets/themes/LICENSE-opentaskbar.txt)).
-- [Lucide](https://lucide.dev) icons, ISC License.
+- Czcionka [Inter](https://github.com/rsms/inter), [SIL Open Font License 1.1](assets/fonts/LICENSE.txt).
+- Motywy, domyślne kolory i część funkcji są wzorowane na [opentaskbar](https://github.com/alztrk/opentaskbar), [licencja MIT](assets/themes/LICENSE-opentaskbar.txt).
+- Ikony [Lucide](https://lucide.dev), licencja ISC.
